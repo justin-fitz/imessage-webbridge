@@ -1867,8 +1867,12 @@ def create_app(core: AppCore) -> FastAPI:
             if len(members) < 2:
                 return "couldn't read the group's members"
             print(f"[IMSG-SEND] group {chat_id!r} unknown to Messages; starting a new group", flush=True)
-            ok, new_id, err = await _asyncio.to_thread(core.sender.create_group_and_send, members, text,
-                                                       db_path, exclude=chat_id)
+            try:
+                ok, new_id, err = await _asyncio.to_thread(core.sender.create_group_and_send, members, text,
+                                                           db_path, exclude=chat_id)
+            except Exception as e:
+                print(f"[IMSG-SEND] starting a new group crashed: {e!r}", flush=True)
+                return f"starting the group crashed: {e}"
             if not ok or not new_id:
                 return err or "Messages didn't create the group"
             core._mark_sent(new_id, text, None)
@@ -2024,8 +2028,12 @@ def create_app(core: AppCore) -> FastAPI:
                         # (Attachment-only sends too: with no verdict at all the
                         # page times out and marks a delivered photo as failed.)
                         _asyncio.create_task(_confirm_send(ws, client_id, chat_id, chat_style, text, before))
-        except Exception:      # includes WebSocketDisconnect
+        except WebSocketDisconnect:
             pass
+        except Exception as e:
+            # Never silent: a crash here drops the page's connection mid-send.
+            import traceback
+            print(f"[IMSG-WS] connection handler crashed: {e!r}\n{traceback.format_exc()}", flush=True)
         finally:
             manager.disconnect(ws)
             ping_task.cancel()

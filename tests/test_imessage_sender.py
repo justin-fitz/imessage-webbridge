@@ -262,3 +262,25 @@ def test_wait_for_group_skips_stale_group():
     found = IMessageSender._wait_for_group("db", ["a", "b"], lambda db, r: next(calls),
                                            timeout=5.0, exclude="chatOLD")
     assert found == "chatNEW"
+
+
+@patch("imessage_sender.IMessageSender._wait_for_group", return_value="chatNEW")
+@patch("imessage_sender.subprocess.run")
+def test_create_group_survives_make_chat_timeout(mock_run, _wait):
+    """A hung `make new text chat` must fall through to the compose window, not raise."""
+    import subprocess
+    mock_run.side_effect = [subprocess.TimeoutExpired("osascript", 15),
+                            MagicMock(returncode=0, stderr="", stdout="")]
+    ok, chat_id, err = IMessageSender().create_group_and_send(["+15551234567", "+15559876543"], "hi", "db")
+    assert (ok, chat_id) == (True, "chatNEW")
+    assert mock_run.call_count == 2
+    assert "open location" in mock_run.call_args_list[1][0][0][2]
+
+
+@patch("imessage_sender.subprocess.run")
+def test_create_group_both_timeouts_report_reason(mock_run):
+    import subprocess
+    mock_run.side_effect = subprocess.TimeoutExpired("osascript", 15)
+    ok, chat_id, err = IMessageSender().create_group_and_send(["+15551234567", "+15559876543"], "hi", "db")
+    assert ok is False and chat_id is None
+    assert "did not respond" in err

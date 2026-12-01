@@ -290,14 +290,17 @@ tell application "Messages"
 end tell
 """.replace("%PARTS%", parts)
         env = os.environ.copy(); env["IMSG_TEXT"] = text
-        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15, env=env)
-        if res.returncode == 0:
+        print(f"[IMSG-GROUP] starting a group with {len(recipients)} people: trying make new text chat", flush=True)
+        rc, err = self._osascript(script, timeout=15, env=env)
+        if rc == 0:
             found = self._wait_for_group(db_path, recipients, find_group_chat, exclude=exclude)
             if found:
+                print(f"[IMSG-GROUP] make new text chat created {found!r}", flush=True)
                 return True, found, ""
             attempts.append("make new text chat: rc=0 but no chat appeared")
         else:
-            attempts.append(f"make new text chat: {res.stderr.strip()[:160]}")
+            attempts.append(f"make new text chat: {err[:160]}")
+        print(f"[IMSG-GROUP] {attempts[-1]}; trying the compose window", flush=True)
 
         # 2. compose URL + Return
         from urllib.parse import quote
@@ -309,17 +312,32 @@ open location "%URL%"
 delay 2.5
 tell application "System Events" to tell process "Messages" to keystroke return
 """.replace("%URL%", _as_str(url))
-        res = subprocess.run(["osascript", "-e", script2], capture_output=True, text=True, timeout=20)
-        if res.returncode != 0:
-            attempts.append(f"compose URL: {res.stderr.strip()[:160]}")
+        rc, err = self._osascript(script2, timeout=20)
+        if rc != 0:
+            attempts.append(f"compose URL: {err[:160]}")
             print("[IMSG-GROUP] " + " | ".join(attempts), flush=True)
             return False, None, " | ".join(attempts)
         found = self._wait_for_group(db_path, recipients, find_group_chat, timeout=8.0, exclude=exclude)
         if found:
+            print(f"[IMSG-GROUP] compose window created {found!r}", flush=True)
             return True, found, ""
         attempts.append("compose URL: sent Return but no matching group appeared in chat.db")
         print("[IMSG-GROUP] " + " | ".join(attempts), flush=True)
         return False, None, " | ".join(attempts)
+
+    @staticmethod
+    def _osascript(script: str, timeout: float, env: dict | None = None) -> tuple[int, str]:
+        """Run an AppleScript; (returncode, stderr). A hang or a missing
+        osascript is a failure with a reason, never an exception: an uncaught
+        TimeoutExpired here used to close the page's connection silently."""
+        try:
+            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True,
+                                 timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return 1, f"Messages did not respond within {timeout:.0f}s"
+        except OSError as e:
+            return 1, f"could not run osascript: {e}"
+        return res.returncode, res.stderr.strip() or (f"osascript exited {res.returncode}" if res.returncode else "")
 
     @staticmethod
     def _wait_for_group(db_path: str, recipients: list[str], find_group_chat, timeout: float = 6.0,
