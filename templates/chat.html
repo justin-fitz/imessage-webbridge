@@ -1161,6 +1161,14 @@ function handleServerEvent(data) {
       }
       updateFocusBanner();
     }
+  } else if (data.type === 'send_progress') {
+    // The bridge is still on it (e.g. starting a new group): wait longer.
+    if (pendingSends.has(data.client_id)) {
+      clearTimeout(pendingSends.get(data.client_id));
+      pendingSends.set(data.client_id, setTimeout(() => settleSend(data.client_id, false,
+        'No confirmation from the bridge. It may not have sent.'), Math.min(data.extend_ms || 75000, 300000)));
+    }
+    if (data.note) composeNote(data.note);
   } else if (data.type === 'send_result') {
     settleSend(data.client_id, data.ok, data.error, data.rowid);
     if (data.moved_to && data.moved_to.chat_identifier) {

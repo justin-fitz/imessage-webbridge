@@ -1997,6 +1997,14 @@ def create_app(core: AppCore) -> FastAPI:
                         # chat.db still lists this group but Messages has no such
                         # chat (deleted there, e.g. in Recently Deleted). Start a
                         # fresh group with the same people and move the page to it.
+                        # This takes a while (Messages has to create the group);
+                        # tell the page so it doesn't give up on the send.
+                        try:
+                            await ws.send_text(json.dumps({"type": "send_progress", "client_id": client_id,
+                                                           "note": "Starting a new group with the same people…",
+                                                           "extend_ms": 150000}))
+                        except Exception:
+                            pass
                         moved = await _restart_group(chat_id, text)
                         if isinstance(moved, dict):
                             # A new group appearing isn't proof the message
