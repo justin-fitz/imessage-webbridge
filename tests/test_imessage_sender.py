@@ -253,9 +253,9 @@ def test_group_send_all_not_found(mock_run):
     mock_run.return_value = MagicMock(returncode=1, stderr=_NOT_FOUND, stdout="")
     sender = IMessageSender()
     assert sender.send_text("chat81402983115552777", 43, "hi") is False
-    assert mock_run.call_count == 4  # any / iMessage / SMS / RCS
+    assert mock_run.call_count == 5  # any / iMessage / SMS / RCS, then one listing of Messages' chats
     # Still carries -1728 (so the caller may start a new group) and says why.
-    assert "-1728" in sender.last_error and "220 most recently active" in sender.last_error
+    assert "-1728" in sender.last_error and "no conversation with exactly these people" in sender.last_error
 
 
 # --- finding the group in Messages by its members --------------------------
@@ -324,7 +324,109 @@ def test_group_send_no_match_explains(mock_run):
     mock_run.side_effect = [nf, nf, nf, nf, MagicMock(returncode=0, stdout="any;+;chat1\t+1555\n", stderr="")]
     sender = IMessageSender()
     assert sender.send_text("chat81402983115552777", 43, "hi", members=[_A, _B]) is False
-    assert "-1728" in sender.last_error and "phone" in sender.last_error
+    assert "-1728" in sender.last_error and "exactly these people" in sender.last_error
+
+
+# --- loading a dormant group by opening it ---------------------------------
+
+_OWN = "any;+;chat81402983115552777"
+_URL = "messages://open?groupid=6DA1CF03-26DD-4F97-B647-D06CFD8F9107"
+_URL2 = "messages://open?message-guid=ABCDEF01-2345-6789-ABCD-EF0123456789"
+
+
+def _nf():
+    return MagicMock(returncode=1, stderr=_NOT_FOUND, stdout="")
+
+
+def _listing(text=""):
+    return MagicMock(returncode=0, stdout=text, stderr="")
+
+
+@patch("imessage_sender.time.sleep")
+@patch("imessage_sender._open_url", return_value=True)
+@patch("imessage_sender.subprocess.run")
+def test_dormant_group_is_opened_then_sent_to(mock_run, mock_open, _sleep):
+    """Messages hasn't loaded the group: open it by its group id, wait for it
+    to appear, send once under its own id."""
+    mock_run.side_effect = [_nf(), _nf(), _nf(), _nf(),
+                            _listing("any;+;chat1\t+15551112222,+15553334444\n"),   # not loaded
+                            _listing("any;+;chat1\t+15551112222,+15553334444\n"),   # still loading
+                            _listing(_OWN + "\t+16507041941,+19703765620\n"),       # loaded
+                            MagicMock(returncode=0, stdout="", stderr="")]
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi", members=[_A, _B], open_urls=[_URL]) is True
+    mock_open.assert_called_once_with(_URL)
+    assert 'chat id "%s"' % _OWN in mock_run.call_args[0][0][2]
+    assert sender.sent_to is None  # same chat the page is on
+    sends = [c for c in mock_run.call_args_list if "IMSG_TEXT" in c[0][0][2]]
+    assert len(sends) == 5  # 4 not-found tries + the one real send
+
+
+@patch("imessage_sender.time.sleep")
+@patch("imessage_sender._open_url", return_value=True)
+@patch("imessage_sender.subprocess.run")
+def test_dormant_group_opens_as_a_sibling(mock_run, mock_open, _sleep):
+    """Messages keeps same-member groups as one conversation: after opening,
+    the people show up under another id; send there and say so."""
+    mock_run.side_effect = [_nf(), _nf(), _nf(), _nf(), _listing(""),
+                            _listing("any;+;chat999\t+19703765620,+16507041941\n"),
+                            MagicMock(returncode=0, stdout="", stderr="")]
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi", members=[_A, _B], open_urls=[_URL]) is True
+    assert sender.sent_to == "chat999"
+
+
+@patch("imessage_sender._GROUP_LOAD_WAIT", 0.0)
+@patch("imessage_sender.time.sleep")
+@patch("imessage_sender._open_url", return_value=True)
+@patch("imessage_sender.subprocess.run")
+def test_dormant_group_that_never_loads_tries_each_id_then_fails(mock_run, mock_open, _sleep):
+    mock_run.side_effect = [_nf(), _nf(), _nf(), _nf()] + [_listing("")] * 10
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi", members=[_A, _B],
+                            open_urls=[_URL, 'messages://open?groupid=x" & evil', "https://example.com/x",
+                                       _URL2]) is False
+    assert [c[0][0] for c in mock_open.call_args_list] == [_URL, _URL2]
+    assert "-1728" in sender.last_error  # nothing was sent: the caller may start a new group
+    assert len([c for c in mock_run.call_args_list if "IMSG_TEXT" in c[0][0][2]]) == 4
+
+
+@patch("imessage_sender.time.sleep")
+@patch("imessage_sender._open_url", return_value=True)
+@patch("imessage_sender.subprocess.run")
+def test_send_after_opening_is_never_retried(mock_run, mock_open, _sleep):
+    """If the one send to the loaded chat fails, stop: no second id, and no
+    -1728 in the reason (which would make the caller start a new group)."""
+    mock_run.side_effect = [_nf(), _nf(), _nf(), _nf(), _listing(""),
+                            _listing(_OWN + "\t+16507041941,+19703765620\n"), _nf()]
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi", members=[_A, _B],
+                            open_urls=[_URL, _URL2]) is False
+    assert mock_open.call_count == 1
+    assert "-1728" not in sender.last_error and "not found" in sender.last_error
+
+
+def test_group_open_ids_own_first_then_same_member_groups(tmp_path):
+    import sqlite3
+    from contacts import get_group_open_ids
+    db = str(tmp_path / "chat.db")
+    c = sqlite3.connect(db)
+    c.executescript("""
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, style INTEGER, group_id TEXT);
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        INSERT INTO handle VALUES (1, '+16507041941'), (2, '+19703765620'), (3, '+15551112222');
+        INSERT INTO chat VALUES (1, 'chatOLD', 43, 'GID-OLDER-1'), (2, 'chatMINE', 43, 'GID-MINE-22'),
+                                (3, 'chatNEWER', 43, 'GID-NEWER-3'), (4, 'chatOTHER', 43, 'GID-OTHER-4'),
+                                (5, 'chatNOGID', 43, NULL);
+        INSERT INTO chat_handle_join VALUES (1,1),(1,2),(2,1),(2,2),(3,1),(3,2),(4,1),(4,2),(4,3),(5,1),(5,2);
+        INSERT INTO chat_message_join VALUES (1, 10), (2, 5), (3, 30), (4, 99);
+    """)
+    c.commit(); c.close()
+    assert get_group_open_ids(db, "chatMINE") == ["GID-MINE-22", "GID-NEWER-3", "GID-OLDER-1"]
+    assert get_group_open_ids(db, "chatNOPE") == []
+    assert get_group_open_ids(str(tmp_path / "missing.db"), "chatMINE") == []
 
 
 # --- starting a new group ---------------------------------------------------
@@ -439,3 +541,34 @@ def test_messages_sdef_check(tmp_path):
     f.write_text('<class name="text chat" code="imct">')
     with patch.object(imessage_sender, "_MESSAGES_SDEF", str(f)):
         assert imessage_sender._messages_can_make_chats() is True
+
+
+def test_send_route_for_a_group_carries_members_and_open_urls(tmp_path):
+    """AppCore hands the sender what it needs to find or load the group."""
+    import sqlite3
+    from app_core import AppCore
+    db = str(tmp_path / "chat.db")
+    c = sqlite3.connect(db)
+    c.executescript("""
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, style INTEGER,
+                           service_name TEXT, group_id TEXT);
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT);
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        INSERT INTO chat VALUES (1, 'any;+;chat123abc', 'chat123abc', 43, 'RCS', '6DA1CF03-26DD-4F97-B647-D06CFD8F9107');
+        INSERT INTO handle VALUES (1, '+16507041941'), (2, '+19703765620');
+        INSERT INTO chat_handle_join VALUES (1, 1), (1, 2);
+        INSERT INTO message VALUES (7, 'ABCDEF01-2345-6789-ABCD-EF0123456789');
+        INSERT INTO chat_message_join VALUES (1, 7);
+    """)
+    c.commit(); c.close()
+    core = AppCore.__new__(AppCore)
+    core.config = MagicMock(); core.config.imessage.db_path = db
+    core.sender = MagicMock(); core.sender.send_text.return_value = True; core.sender.sent_to = None
+    core._recently_sent = {}
+    assert core.send_to_imessage("chat123abc", 43, text="hi") == (True, "")
+    kwargs = core.sender.send_text.call_args[1]
+    assert sorted(kwargs["members"]) == [_A, _B]
+    assert kwargs["chat_guids"] == ["any;+;chat123abc"]
+    assert kwargs["open_urls"] == [_URL, _URL2]

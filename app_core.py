@@ -61,8 +61,14 @@ class AppCore:
         if chat_style == 43:
             # Lets the sender find the group in Messages by who is in it when
             # Messages doesn't answer to chat.db's id for it.
-            from contacts import get_group_members
-            route["members"] = get_group_members(self.config.imessage.db_path, chat_identifier)
+            # And, failing that, load it by opening it (see _send_to_group).
+            from contacts import get_group_members, get_group_open_ids, get_last_message_guid
+            db_path = self.config.imessage.db_path
+            route["members"] = get_group_members(db_path, chat_identifier)
+            route["open_urls"] = [f"messages://open?groupid={g}" for g in get_group_open_ids(db_path, chat_identifier)]
+            last = get_last_message_guid(db_path, chat_identifier)
+            if last:
+                route["open_urls"].append(f"messages://open?message-guid={last}")
         ok, errors, sent_to = True, [], None
         if file_path:
             if not self.sender.send_file(chat_identifier, chat_style, file_path, **route):

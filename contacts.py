@@ -160,6 +160,60 @@ def get_group_members(db_path: str, chat_identifier: str) -> list[str]:
         return []
 
 
+def get_group_open_ids(db_path: str, chat_identifier: str, limit: int = 4) -> list[str]:
+    """chat.db `group_id`s that Messages can open this group by
+    (messages://open?groupid=...), best first: the chat's own, then those of
+    other groups with exactly the same members (Messages keeps same-member
+    groups as one conversation, under whichever id it likes)."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("""
+                SELECT c.ROWID, c.chat_identifier, c.group_id, h.id,
+                       COALESCE((SELECT MAX(j.message_id) FROM chat_message_join j
+                                 WHERE j.chat_id = c.ROWID), 0)
+                FROM chat c
+                JOIN chat_handle_join chj ON chj.chat_id = c.ROWID
+                JOIN handle h ON h.ROWID = chj.handle_id
+                WHERE c.style = 43
+            """).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    chats: dict[int, dict] = {}
+    for rowid, ident, group_id, handle, last in rows:
+        e = chats.setdefault(rowid, {"ident": ident, "gid": group_id or "", "last": last, "members": set()})
+        e["members"].add(_normalize_identifier(handle))
+    own = [c for c in chats.values() if c["ident"] == chat_identifier]
+    if not own:
+        return []
+    target = set().union(*(c["members"] for c in own))
+    siblings = [c for c in chats.values() if c["ident"] != chat_identifier and c["members"] == target]
+    ordered = (sorted(own, key=lambda c: -c["last"]) + sorted(siblings, key=lambda c: -c["last"]))
+    ids = [c["gid"] for c in ordered if c["gid"]]
+    return list(dict.fromkeys(ids))[:limit]
+
+
+def get_last_message_guid(db_path: str, chat_identifier: str) -> str | None:
+    """guid of the newest message in a chat (Messages can open a chat by one:
+    messages://open?message-guid=...)."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute("""
+                SELECT m.guid FROM message m
+                JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                JOIN chat c ON c.ROWID = cmj.chat_id
+                WHERE c.chat_identifier = ? ORDER BY m.ROWID DESC LIMIT 1
+            """, (chat_identifier,)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
 def _normalize_identifier(identifier: str) -> str:
     """Normalize a phone number or email for set comparison."""
     if "@" in identifier:

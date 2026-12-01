@@ -188,6 +188,22 @@ def _screen_locked() -> bool:
         return False
 
 
+# The only URLs handed to Messages: open a group by its chat.db group_id, or
+# the chat holding a message by that message's guid (ids are UUIDs/digests).
+_OPEN_URL_PATTERN = re.compile(r"^messages://open\?(groupid|message-guid)=[0-9A-Za-z\-]{8,80}$")
+# How long Messages gets to load a group after being told to open it
+# (measured: about 1s).
+_GROUP_LOAD_WAIT = 6.0
+
+
+def _open_url(url: str) -> bool:
+    """Hand a URL to its app in the background (no focus change)."""
+    try:
+        return subprocess.run(["open", "-g", url], capture_output=True, timeout=10).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 class IMessageSender:
     def __init__(self):
         # Why the most recent send failed (AppleScript stderr), for the UI.
@@ -197,7 +213,8 @@ class IMessageSender:
         self.sent_to: str | None = None
 
     def send_text(self, chat_identifier: str, chat_style: int, text: str, service: str | None = None,
-                  chat_guids: list[str] | None = None, members: list[str] | None = None) -> bool:
+                  chat_guids: list[str] | None = None, members: list[str] | None = None,
+                  open_urls: list[str] | None = None) -> bool:
         self.last_error = ""
         self.sent_to = None
         if not _validate_identifier(chat_identifier, chat_style):
@@ -205,7 +222,8 @@ class IMessageSender:
             self.last_error = "invalid chat identifier"
             return False
         if chat_style == 43:
-            return self._send_to_group(chat_identifier, text=text, chat_guids=chat_guids, members=members)
+            return self._send_to_group(chat_identifier, text=text, chat_guids=chat_guids, members=members,
+                                       open_urls=open_urls)
         if self._send_to_buddy(chat_identifier, text=text, service=service):
             return True
         # Fall back to the existing thread itself, addressed by its chat.db
@@ -226,7 +244,8 @@ end tell
         return False
 
     def send_file(self, chat_identifier: str, chat_style: int, file_path: str, service: str | None = None,
-                  chat_guids: list[str] | None = None, members: list[str] | None = None) -> bool:
+                  chat_guids: list[str] | None = None, members: list[str] | None = None,
+                  open_urls: list[str] | None = None) -> bool:
         self.last_error = ""
         self.sent_to = None
         if not _validate_identifier(chat_identifier, chat_style):
@@ -245,7 +264,7 @@ end tell
         try:
             if chat_style == 43:
                 return self._send_to_group(chat_identifier, file_path=tmp_path, chat_guids=chat_guids,
-                                           members=members)
+                                           members=members, open_urls=open_urls)
             return self._send_to_buddy(chat_identifier, file_path=tmp_path, service=service)
         finally:
             # Defer cleanup of the staged copy.  The AppleScript `send` returns
@@ -290,7 +309,8 @@ end tell
             return self._run_applescript(script, env_file=file_path)
 
     def _send_to_group(self, chat_identifier: str, text: str | None = None, file_path: str | None = None,
-                       chat_guids: list[str] | None = None, members: list[str] | None = None) -> bool:
+                       chat_guids: list[str] | None = None, members: list[str] | None = None,
+                       open_urls: list[str] | None = None) -> bool:
         # Messages resolves `chat id` only by the thread's exact guid, whose
         # prefix is the service it was created on ("iMessage;+;chat…",
         # "SMS;+;chat…", "RCS;+;chat…") or "any;+;chat…" on newer builds.
@@ -314,28 +334,56 @@ end tell
                     f"Messages has no chat for this group (tried {len(errors)} ids): {errors[-1]}")
                 return False
 
-        # Every id was "not found", so nothing has been sent yet.  Messages may
-        # hold a thread with exactly these people under another id (chat.db
-        # often keeps several groups with the same members); find it by its
-        # members and send there, once.
-        if members and len(members) >= 2:
-            matches = [m for m in self.find_loaded_groups(members) if m not in candidates]
-            if matches:
-                print(f"[IMSG-SEND] group {chat_identifier!r}: Messages has these people as {matches[0]!r}", flush=True)
-                if self._send_to_chat_id(matches[0], text, file_path):
-                    self.sent_to = matches[0].split(";+;", 1)[1]
-                    return True
-                self.last_error = f"sending to {matches[0]} (same people): {self.last_error}"
-                return False
+        # Every id was "not found", so nothing has been sent yet.  Messages on
+        # macOS 26+ only exposes its ~220 most recently active conversations
+        # to AppleScript, and it keeps groups with the same people as one
+        # conversation under whichever id it likes.  So: look for a loaded
+        # chat with exactly these people; failing that, have Messages open
+        # the group (which loads it) and look again.  Then send there, once.
+        target = self._locate_group(candidates, members)
+        for url in ([] if target else open_urls or []):
+            if not _OPEN_URL_PATTERN.fullmatch(url):
+                continue
+            print(f"[IMSG-SEND] group {chat_identifier!r} isn't loaded in Messages; opening it ({url})", flush=True)
+            if not _open_url(url):
+                continue
+            deadline = time.time() + _GROUP_LOAD_WAIT
+            while not target and time.time() < deadline:
+                time.sleep(0.5)
+                target = self._locate_group(candidates, members)
+            if target:
+                break
+        if target:
+            if target not in candidates:
+                print(f"[IMSG-SEND] group {chat_identifier!r}: Messages has these people as {target!r}", flush=True)
+            if self._send_to_chat_id(target, text, file_path):
+                if target.split(";+;", 1)[1] != chat_identifier:
+                    self.sent_to = target.split(";+;", 1)[1]
+                return True
+            # Whatever the error, this was the one attempt: no further tries.
+            # (-1728 is dropped from the reason so no caller starts a new
+            # group on top of a chat Messages demonstrably has.)
+            self.last_error = f"sending to {target}: {self.last_error}".replace("(-1728)", "(not found)")
+            return False
 
-        # Messages on macOS 26+ only exposes its ~220 most recently active
-        # conversations to AppleScript; an older one answers -1728 under every
-        # id until a new message in it (say, from the phone) brings it back.
         self.last_error = (
-            f"Messages on this Mac doesn't have this group loaded (it only lets the bridge reach about "
-            f"the 220 most recently active conversations, and this one is older). Sending one message "
-            f"to it from your phone brings it back. [tried {len(errors)} ids: {errors[-1]}]")
+            f"Messages on this Mac has no conversation with exactly these people, and couldn't open this "
+            f"group either. [tried {len(errors)} ids: {errors[-1]}]")
         return False
+
+    def _locate_group(self, candidates: list[str], members: list[str] | None) -> str | None:
+        """The loaded Messages chat to send to: one of `candidates` (the
+        group's own ids) if loaded, else the first with exactly `members`."""
+        from contacts import _normalize_identifier
+        loaded = self._list_loaded_groups()
+        ids = {chat_id for chat_id, _ in loaded}
+        for c in candidates:
+            if c in ids:
+                return c
+        target = {_normalize_identifier(m) for m in members or [] if m}
+        if len(target) < 2:
+            return None
+        return next((chat_id for chat_id, handles in loaded if handles == target), None)
 
     def _send_to_chat_id(self, chat_id: str, text: str | None, file_path: str | None) -> bool:
         if text is not None:
@@ -371,12 +419,10 @@ end repeat
 return out
 """
 
-    def find_loaded_groups(self, members: list[str]) -> list[str]:
-        """Ids of the group chats Messages has loaded whose members are exactly
-        `members`, as Messages lists them (most recent first). [] when none or
-        when Messages can't be asked."""
+    def _list_loaded_groups(self) -> list[tuple[str, set]]:
+        """(chat id, normalized member handles) for each group chat Messages
+        has loaded, in Messages' order. [] when Messages can't be asked."""
         from contacts import _normalize_identifier
-        target = {_normalize_identifier(m) for m in members if m}
         rc, out, err = self._osascript_out(self._LIST_GROUPS_SCRIPT, timeout=8)
         if rc != 0:
             print(f"[IMSG-SEND] couldn't list Messages' chats: {err[:160]}", flush=True)
@@ -385,11 +431,16 @@ return out
         for line in out.splitlines():
             chat_id, _, handles = line.partition("\t")
             chat_id = chat_id.strip()
-            if ";+;" not in chat_id or not _CHAT_GUID_PATTERN.fullmatch(chat_id):
-                continue
-            if {_normalize_identifier(h) for h in handles.split(",") if h.strip()} == target:
-                found.append(chat_id)
+            if ";+;" in chat_id and _CHAT_GUID_PATTERN.fullmatch(chat_id):
+                found.append((chat_id, {_normalize_identifier(h) for h in handles.split(",") if h.strip()}))
         return found
+
+    def find_loaded_groups(self, members: list[str]) -> list[str]:
+        """Ids of the group chats Messages has loaded whose members are exactly
+        `members`, as Messages lists them. [] when none."""
+        from contacts import _normalize_identifier
+        target = {_normalize_identifier(m) for m in members if m}
+        return [chat_id for chat_id, handles in self._list_loaded_groups() if handles == target]
 
     def create_group_and_send(self, recipients: list[str], text: str, db_path: str,
                               exclude: str | None = None) -> tuple[bool, str | None, str]:
