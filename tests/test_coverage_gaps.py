@@ -1387,6 +1387,29 @@ class TestWebSocketEndpoint:
             ws.receive_text()
         core.sender.send_text.assert_called_once()
 
+    def test_ws_group_unknown_to_messages_restarts_group(self, tmp_path):
+        """Sending in a group Messages no longer has (-1728) starts a new group
+        with the same people and points the page at it."""
+        client, core = self._make_client(tmp_path)
+        token = self._get_session(client)
+        client.cookies.set("session", token)
+        core.sender = MagicMock()
+        core.sender.send_text.return_value = False
+        core.sender.last_error = 'Can’t get chat id "RCS;+;chat123". (-1728)'
+        core.sender.create_group_and_send.return_value = (True, "chatNEW", "")
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "send", "chat_identifier": "chat123", "chat_style": 43,
+                                     "text": "hi both", "client_id": "c9"}))
+            while True:
+                data = json.loads(ws.receive_text())
+                if data.get("type") == "send_result":
+                    break
+        assert data["ok"] is True and data["client_id"] == "c9"
+        assert data["moved_to"]["chat_identifier"] == "chatNEW"
+        args, kwargs = core.sender.create_group_and_send.call_args
+        assert sorted(args[0]) == ["+15551234567", "+15559876543"] and args[1] == "hi both"
+        assert kwargs["exclude"] == "chat123"
+
     def test_ws_unknown_chat_ignored(self, tmp_path):
         """Message to unknown chat is ignored."""
         client, core = self._make_client(tmp_path)

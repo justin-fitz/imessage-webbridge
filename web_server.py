@@ -1844,15 +1844,38 @@ def create_app(core: AppCore) -> FastAPI:
 
         import asyncio as _asyncio
 
-        async def _send_result(ws, client_id: str, chat_id: str, ok: bool, error: str = "", rowid: int = 0):
+        async def _send_result(ws, client_id: str, chat_id: str, ok: bool, error: str = "", rowid: int = 0,
+                               moved_to: dict | None = None):
             if not ok:
                 print(f"[IMSG-SEND] send to {chat_id!r} failed: {error}", flush=True)
+            result = {"type": "send_result", "client_id": client_id, "chat_identifier": chat_id,
+                      "ok": ok, "error": error, "rowid": rowid}
+            if moved_to:
+                result["moved_to"] = moved_to
             try:
-                await ws.send_text(json.dumps({"type": "send_result", "client_id": client_id,
-                                               "chat_identifier": chat_id, "ok": ok, "error": error,
-                                               "rowid": rowid}))
+                await ws.send_text(json.dumps(result))
             except Exception:
                 pass
+
+        async def _restart_group(chat_id: str, text: str) -> dict | str:
+            """Send `text` as the first message of a new group with the same
+            members as `chat_id`. Returns the new chat ({chat_identifier,
+            chat_style, display_name}) or the reason it failed."""
+            nonlocal known_chats
+            db_path = core.config.imessage.db_path
+            members = await _asyncio.to_thread(get_group_members, db_path, chat_id)
+            if len(members) < 2:
+                return "couldn't read the group's members"
+            print(f"[IMSG-SEND] group {chat_id!r} unknown to Messages; starting a new group", flush=True)
+            ok, new_id, err = await _asyncio.to_thread(core.sender.create_group_and_send, members, text,
+                                                       db_path, exclude=chat_id)
+            if not ok or not new_id:
+                return err or "Messages didn't create the group"
+            core._mark_sent(new_id, text, None)
+            known_chats = await _asyncio.to_thread(_get_known_chat_identifiers, db_path)
+            web_handler._group_names.pop(new_id, None)
+            name = await _asyncio.to_thread(group_display_name, db_path, new_id, contact_store.contacts)
+            return {"chat_identifier": new_id, "chat_style": 43, "display_name": name}
 
         async def _echo_sent(ws, chat_id: str, chat_style: int, text: str, rowid: int):
             """Show a message sent from this browser in every *other* open
@@ -1968,6 +1991,15 @@ def create_app(core: AppCore) -> FastAPI:
                         ok, err = await _asyncio.to_thread(core.send_to_imessage, chat_id, chat_style, text=text)
                     else:
                         ok, err = True, ""
+                    if f_ok and not ok and text and chat_style == 43 and "-1728" in err:
+                        # chat.db still lists this group but Messages has no such
+                        # chat (deleted there, e.g. in Recently Deleted). Start a
+                        # fresh group with the same people and move the page to it.
+                        moved = await _restart_group(chat_id, text)
+                        if isinstance(moved, dict):
+                            await _send_result(ws, client_id, chat_id, True, moved_to=moved)
+                            continue
+                        err = f"{err}; starting a new group with the same people also failed: {moved}"
                     if not (f_ok and ok):
                         await _send_result(ws, client_id, chat_id, False, "; ".join(e for e in (f_err, err) if e))
                     elif text or file_path:

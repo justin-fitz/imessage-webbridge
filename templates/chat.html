@@ -1163,6 +1163,16 @@ function handleServerEvent(data) {
     }
   } else if (data.type === 'send_result') {
     settleSend(data.client_id, data.ok, data.error, data.rowid);
+    if (data.moved_to && data.moved_to.chat_identifier) {
+      // Messages no longer had this group, so the bridge sent the message as
+      // the first one in a new group with the same people. Go there.
+      const m = data.moved_to;
+      api('/api/chats').then(chats => { if (chats) refreshChatList(chats); });
+      if (state.chatId === data.chat_identifier) {
+        Promise.resolve(openChatById(m.chat_identifier, m.chat_style, m.display_name)).then(() =>
+          composeNote('Messages no longer had that group, so this started a new group with the same people.'));
+      }
+    }
   } else if (data.type === 'read_sync') {
     // iPhone/Messages.app marked this chat read — clear our in-memory badge.
     // Server already cleared the webapp_read_horizon row in _check_read_sync.
