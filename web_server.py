@@ -1668,7 +1668,10 @@ def create_app(core: AppCore) -> FastAPI:
             group = find_group_chat(core.config.imessage.db_path, recipients)
             if group:
                 chat_id, style = group
-                ok, err = await asyncio.to_thread(core.send_to_imessage, chat_id, style, text=text)
+                ok, err, moved = await asyncio.to_thread(core.send_to_imessage_ex, chat_id, style, text=text)
+                if ok and moved:
+                    # Messages only had these people under another group.
+                    chat_id = moved
                 if not ok and "-1728" not in err:
                     raise HTTPException(status_code=502, detail=f"Messages could not send: {err}")
                 if not ok:
@@ -1932,13 +1935,15 @@ def create_app(core: AppCore) -> FastAPI:
                            "Mac is signed in and, for SMS, that Text Message Forwarding to this Mac is on."), 0
 
         async def _confirm_send(ws, client_id: str, chat_id: str, chat_style: int, text: str,
-                                before: int, timeout: float = 60.0):
-            ok, error, rowid = await _await_verdict(chat_id, before, timeout)
+                                before: int, timeout: float = 60.0, check_id: str | None = None,
+                                moved_to: dict | None = None):
+            # check_id: the chat the message actually went to, if not chat_id.
+            ok, error, rowid = await _await_verdict(check_id or chat_id, before, timeout)
             if ok is None:
                 return
-            await _send_result(ws, client_id, chat_id, ok, error, rowid=rowid)
+            await _send_result(ws, client_id, chat_id, ok, error, rowid=rowid, moved_to=moved_to if ok else None)
             if ok:
-                await _echo_sent(ws, chat_id, chat_style, text, rowid)
+                await _echo_sent(ws, check_id or chat_id, chat_style, text, rowid)
 
         ping_task = _asyncio.create_task(_ping_loop())
         try:
@@ -1989,12 +1994,19 @@ def create_app(core: AppCore) -> FastAPI:
                     client_id = str(msg.get("client_id", ""))[:64]
                     before = core.latest_message_rowid()
                     # osascript can take seconds; keep it off the event loop.
+                    # A group Messages only has under another id gets the
+                    # message there; follow it (moved_id) to confirm the send
+                    # and move the page.
+                    moved_id = None
                     if file_path:
-                        f_ok, f_err = await _asyncio.to_thread(core.send_to_imessage, chat_id, chat_style, file_path=file_path)
+                        f_ok, f_err, moved_id = await _asyncio.to_thread(core.send_to_imessage_ex, chat_id, chat_style,
+                                                                         file_path=file_path)
                     else:
                         f_ok, f_err = True, ""
                     if text:
-                        ok, err = await _asyncio.to_thread(core.send_to_imessage, chat_id, chat_style, text=text)
+                        ok, err, t_moved = await _asyncio.to_thread(core.send_to_imessage_ex, chat_id, chat_style,
+                                                                    text=text)
+                        moved_id = moved_id or t_moved
                     else:
                         ok, err = True, ""
                     if f_ok and not ok and text and chat_style == 43 and "-1728" in err:
@@ -2027,7 +2039,16 @@ def create_app(core: AppCore) -> FastAPI:
                         # confirm the row lands in chat.db without an error.
                         # (Attachment-only sends too: with no verdict at all the
                         # page times out and marks a delivered photo as failed.)
-                        _asyncio.create_task(_confirm_send(ws, client_id, chat_id, chat_style, text, before))
+                        if moved_id:
+                            known_chats = await _asyncio.to_thread(_get_known_chat_identifiers,
+                                                                   core.config.imessage.db_path)
+                            name = await _asyncio.to_thread(group_display_name, core.config.imessage.db_path,
+                                                            moved_id, contact_store.contacts)
+                            _asyncio.create_task(_confirm_send(
+                                ws, client_id, chat_id, chat_style, text, before, check_id=moved_id,
+                                moved_to={"chat_identifier": moved_id, "chat_style": 43, "display_name": name}))
+                        else:
+                            _asyncio.create_task(_confirm_send(ws, client_id, chat_id, chat_style, text, before))
         except WebSocketDisconnect:
             pass
         except Exception as e:

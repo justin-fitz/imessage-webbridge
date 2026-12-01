@@ -790,6 +790,18 @@ class TestAppEndpoints:
         assert args[:2] == (["+15551234567", "+15559876543"], "hi both")
         assert kwargs["exclude"] == "chat123"
 
+    def test_send_new_message_group_under_other_id(self, tmp_path):
+        client, core = self._make_client(tmp_path)
+        self._login(client)
+        core.sender = MagicMock()
+        core.sender.send_text.return_value = True
+        core.sender.sent_to = "chatOTHER"
+        resp = client.post("/api/messages/new",
+                           json={"recipients": ["+15551234567", "+15559876543"], "text": "hi both"})
+        assert resp.status_code == 200
+        assert resp.json()["chat_identifier"] == "chatOTHER" and resp.json()["created"] is False
+        core.sender.create_group_and_send.assert_not_called()
+
     def test_send_new_message_group_other_error_is_502(self, tmp_path):
         client, core = self._make_client(tmp_path)
         self._login(client)
@@ -1411,6 +1423,34 @@ class TestWebSocketEndpoint:
         args, kwargs = core.sender.create_group_and_send.call_args
         assert sorted(args[0]) == ["+15551234567", "+15559876543"] and args[1] == "hi both"
         assert kwargs["exclude"] == "chat123"
+
+    def test_ws_group_found_under_other_id_follows_it(self, tmp_path):
+        """Messages had the people under another group id: the send is
+        confirmed in that chat and the page is moved there."""
+        client, core = self._make_client(tmp_path)
+        token = self._get_session(client)
+        client.cookies.set("session", token)
+        core.sender = MagicMock()
+        core.sender.send_text.return_value = True
+        core.sender.sent_to = "chatOTHER"
+        checked = []
+        def find(cid, before):
+            checked.append(cid)
+            return (11, 0, True) if cid == "chatOTHER" else None
+        core.find_sent_row = find
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "send", "chat_identifier": "chat123", "chat_style": 43,
+                                     "text": "hi both", "client_id": "c11"}))
+            while True:
+                data = json.loads(ws.receive_text())
+                if data.get("type") == "send_result":
+                    break
+        assert data["ok"] is True and data["rowid"] == 11
+        assert data["moved_to"]["chat_identifier"] == "chatOTHER"
+        assert set(checked) == {"chatOTHER"}
+        core.sender.create_group_and_send.assert_not_called()
+        _, kwargs = core.sender.send_text.call_args
+        assert sorted(kwargs["members"]) == ["+15551234567", "+15559876543"]
 
     def test_ws_restarted_group_send_that_fails_is_reported(self, tmp_path):
         """The new group appearing isn't enough: if its message errors, say so."""

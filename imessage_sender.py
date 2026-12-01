@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -124,20 +125,87 @@ def _service_keyword(service: str | None) -> str:
     return service if service in _VALID_SERVICES else "iMessage"
 
 
+def _latest_rowid(db_path: str) -> int:
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT COALESCE(MAX(ROWID), 0) FROM message").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return 0
+
+
+def _group_sent_since(db_path: str, recipients: list[str], since_rowid: int) -> str | None:
+    """chat_identifier of a group whose members are exactly `recipients` and
+    that has a message from us newer than `since_rowid`."""
+    from contacts import _normalize_identifier
+    target = {_normalize_identifier(r) for r in recipients if r}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("""
+                SELECT c.ROWID, c.chat_identifier, h.id FROM chat c
+                JOIN chat_handle_join chj ON chj.chat_id = c.ROWID
+                JOIN handle h ON h.ROWID = chj.handle_id
+                WHERE c.style = 43 AND c.ROWID IN (
+                    SELECT cmj.chat_id FROM chat_message_join cmj
+                    JOIN message m ON m.ROWID = cmj.message_id
+                    WHERE m.ROWID > ? AND m.is_from_me = 1)
+            """, (since_rowid,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    chats: dict[int, tuple[str, set]] = {}
+    for rowid, ident, handle in rows:
+        chats.setdefault(rowid, (ident, set()))[1].add(_normalize_identifier(handle))
+    for ident, members in chats.values():
+        if members == target:
+            return ident
+    return None
+
+
+_MESSAGES_SDEF = "/System/Applications/Messages.app/Contents/Resources/Messages.sdef"
+
+
+def _messages_can_make_chats() -> bool:
+    """Whether this macOS's Messages still scripts `make new text chat`."""
+    try:
+        with open(_MESSAGES_SDEF, encoding="utf-8") as f:
+            return 'name="text chat"' in f.read()
+    except OSError:
+        return True  # can't tell; let the attempt say why
+
+
+def _screen_locked() -> bool:
+    try:
+        out = subprocess.run(["ioreg", "-n", "Root", "-d1", "-a"], capture_output=True, timeout=3).stdout
+        import plistlib
+        users = plistlib.loads(out).get("IOConsoleUsers", [])
+        return any(u.get("CGSSessionScreenIsLocked") for u in users)
+    except Exception:
+        return False
+
+
 class IMessageSender:
     def __init__(self):
         # Why the most recent send failed (AppleScript stderr), for the UI.
         self.last_error = ""
+        # chat_identifier the most recent group send actually went to, when
+        # Messages only had these people under a different group.
+        self.sent_to: str | None = None
 
     def send_text(self, chat_identifier: str, chat_style: int, text: str, service: str | None = None,
-                  chat_guids: list[str] | None = None) -> bool:
+                  chat_guids: list[str] | None = None, members: list[str] | None = None) -> bool:
         self.last_error = ""
+        self.sent_to = None
         if not _validate_identifier(chat_identifier, chat_style):
             print(f"Invalid chat identifier: {chat_identifier}")
             self.last_error = "invalid chat identifier"
             return False
         if chat_style == 43:
-            return self._send_to_group(chat_identifier, text=text, chat_guids=chat_guids)
+            return self._send_to_group(chat_identifier, text=text, chat_guids=chat_guids, members=members)
         if self._send_to_buddy(chat_identifier, text=text, service=service):
             return True
         # Fall back to the existing thread itself, addressed by its chat.db
@@ -158,8 +226,9 @@ end tell
         return False
 
     def send_file(self, chat_identifier: str, chat_style: int, file_path: str, service: str | None = None,
-                  chat_guids: list[str] | None = None) -> bool:
+                  chat_guids: list[str] | None = None, members: list[str] | None = None) -> bool:
         self.last_error = ""
+        self.sent_to = None
         if not _validate_identifier(chat_identifier, chat_style):
             print(f"Invalid chat identifier: {chat_identifier}")
             self.last_error = "invalid chat identifier"
@@ -175,7 +244,8 @@ end tell
               f"staged_exists={os.path.isfile(tmp_path)}", flush=True)
         try:
             if chat_style == 43:
-                return self._send_to_group(chat_identifier, file_path=tmp_path, chat_guids=chat_guids)
+                return self._send_to_group(chat_identifier, file_path=tmp_path, chat_guids=chat_guids,
+                                           members=members)
             return self._send_to_buddy(chat_identifier, file_path=tmp_path, service=service)
         finally:
             # Defer cleanup of the staged copy.  The AppleScript `send` returns
@@ -220,7 +290,7 @@ end tell
             return self._run_applescript(script, env_file=file_path)
 
     def _send_to_group(self, chat_identifier: str, text: str | None = None, file_path: str | None = None,
-                       chat_guids: list[str] | None = None) -> bool:
+                       chat_guids: list[str] | None = None, members: list[str] | None = None) -> bool:
         # Messages resolves `chat id` only by the thread's exact guid, whose
         # prefix is the service it was created on ("iMessage;+;chat…",
         # "SMS;+;chat…", "RCS;+;chat…") or "any;+;chat…" on newer builds.
@@ -234,75 +304,152 @@ end tell
         candidates = list(dict.fromkeys(candidates))
         errors = []
         for chat_id in candidates:
-            if text is not None:
-                script = """
-tell application "Messages"
-    set targetChat to chat id "%CHAT_ID%"
-    send (system attribute "IMSG_TEXT") to targetChat
-end tell
-""".replace("%CHAT_ID%", _as_str(chat_id))
-                ok = self._run_applescript(script, env_text=text)
-            else:
-                # File path must be a literal (see _send_to_buddy).
-                script = """
-tell application "Messages"
-    set targetChat to chat id "%CHAT_ID%"
-    send (POSIX file "%FILE%") to targetChat
-end tell
-""".replace("%CHAT_ID%", _as_str(chat_id)).replace("%FILE%", _as_str(file_path))
-                ok = self._run_applescript(script, env_file=file_path)
-            if ok:
+            if self._send_to_chat_id(chat_id, text, file_path):
                 if errors:
                     print(f"[IMSG-SEND] group {chat_identifier!r} sent via {chat_id!r}", flush=True)
                 return True
             errors.append(self.last_error)
             if "-1728" not in self.last_error:
-                break
-        self.last_error = errors[-1] if len(errors) == 1 else (
-            f"Messages has no chat for this group (tried {len(errors)} ids): {errors[-1]}")
+                self.last_error = errors[-1] if len(errors) == 1 else (
+                    f"Messages has no chat for this group (tried {len(errors)} ids): {errors[-1]}")
+                return False
+
+        # Every id was "not found", so nothing has been sent yet.  Messages may
+        # hold a thread with exactly these people under another id (chat.db
+        # often keeps several groups with the same members); find it by its
+        # members and send there, once.
+        if members and len(members) >= 2:
+            matches = [m for m in self.find_loaded_groups(members) if m not in candidates]
+            if matches:
+                print(f"[IMSG-SEND] group {chat_identifier!r}: Messages has these people as {matches[0]!r}", flush=True)
+                if self._send_to_chat_id(matches[0], text, file_path):
+                    self.sent_to = matches[0].split(";+;", 1)[1]
+                    return True
+                self.last_error = f"sending to {matches[0]} (same people): {self.last_error}"
+                return False
+
+        # Messages on macOS 26+ only exposes its ~220 most recently active
+        # conversations to AppleScript; an older one answers -1728 under every
+        # id until a new message in it (say, from the phone) brings it back.
+        self.last_error = (
+            f"Messages on this Mac doesn't have this group loaded (it only lets the bridge reach about "
+            f"the 220 most recently active conversations, and this one is older). Sending one message "
+            f"to it from your phone brings it back. [tried {len(errors)} ids: {errors[-1]}]")
         return False
+
+    def _send_to_chat_id(self, chat_id: str, text: str | None, file_path: str | None) -> bool:
+        if text is not None:
+            script = """
+tell application "Messages"
+    set targetChat to chat id "%CHAT_ID%"
+    send (system attribute "IMSG_TEXT") to targetChat
+end tell
+""".replace("%CHAT_ID%", _as_str(chat_id))
+            return self._run_applescript(script, env_text=text)
+        # File path must be a literal (see _send_to_buddy).
+        script = """
+tell application "Messages"
+    set targetChat to chat id "%CHAT_ID%"
+    send (POSIX file "%FILE%") to targetChat
+end tell
+""".replace("%CHAT_ID%", _as_str(chat_id)).replace("%FILE%", _as_str(file_path))
+        return self._run_applescript(script, env_file=file_path)
+
+    # Two Apple events for the whole list (ids, then members); measured at
+    # ~0.1s for 224 chats.  A per-chat loop takes seconds and blocks Messages,
+    # which makes the bridge's own sends time out meanwhile.
+    _LIST_GROUPS_SCRIPT = """
+tell application "Messages"
+    set chatIds to id of every chat
+    set chatHandles to handle of participants of every chat
+end tell
+set AppleScript's text item delimiters to ","
+set out to ""
+repeat with i from 1 to count of chatIds
+    set out to out & (item i of chatIds) & tab & ((item i of chatHandles) as text) & linefeed
+end repeat
+return out
+"""
+
+    def find_loaded_groups(self, members: list[str]) -> list[str]:
+        """Ids of the group chats Messages has loaded whose members are exactly
+        `members`, as Messages lists them (most recent first). [] when none or
+        when Messages can't be asked."""
+        from contacts import _normalize_identifier
+        target = {_normalize_identifier(m) for m in members if m}
+        rc, out, err = self._osascript_out(self._LIST_GROUPS_SCRIPT, timeout=8)
+        if rc != 0:
+            print(f"[IMSG-SEND] couldn't list Messages' chats: {err[:160]}", flush=True)
+            return []
+        found = []
+        for line in out.splitlines():
+            chat_id, _, handles = line.partition("\t")
+            chat_id = chat_id.strip()
+            if ";+;" not in chat_id or not _CHAT_GUID_PATTERN.fullmatch(chat_id):
+                continue
+            if {_normalize_identifier(h) for h in handles.split(",") if h.strip()} == target:
+                found.append(chat_id)
+        return found
 
     def create_group_and_send(self, recipients: list[str], text: str, db_path: str,
                               exclude: str | None = None) -> tuple[bool, str | None, str]:
         """Start a NEW group thread with `recipients` by sending `text` to it.
 
         Messages has no reliable scripting call for this, so try in order:
-          1. AppleScript `make new text chat` (works on some macOS builds).
+          1. AppleScript `make new text chat`, only where Messages' dictionary
+             still has it (macOS 26+ removed it: "Can't get text chat").
           2. Open Messages' compose URL (sms:a,b?body=...) which pre-fills a new
-             group draft, then press Return via System Events. Needs Accessibility
-             for the bridge's python (System Settings > Privacy > Accessibility).
-        Either way, success is only claimed once chat.db shows a group whose
-        members exactly match `recipients`. Returns (ok, chat_identifier, error).
+             group draft, then press Return via System Events. This needs the
+             bridge's python to be allowed to control System Events and to have
+             Accessibility, and the screen to be unlocked; each is checked first,
+             so a missing one fails at once with the reason, not after a hang.
+        Success is only claimed once chat.db shows a new message from us in a
+        group whose members exactly match `recipients` (Messages may reuse an
+        older group with the same people, `exclude` included). Returns
+        (ok, chat_identifier, error).
         """
-        from contacts import find_group_chat
         for r in recipients:
             if not _BUDDY_PATTERN.fullmatch(r):
                 return False, None, f"invalid recipient {r!r}"
-        parts = ", ".join(f'participant "{_as_str(r)}" of targetService' for r in recipients)
+        since = _latest_rowid(db_path)
         attempts: list[str] = []
+        print(f"[IMSG-GROUP] starting a group with {len(recipients)} people"
+              + (f" (replacing {exclude!r})" if exclude else ""), flush=True)
 
         # 1. scripting API
-        script = """
+        if _messages_can_make_chats():
+            parts = ", ".join(f'participant "{_as_str(r)}" of targetService' for r in recipients)
+            script = """
 tell application "Messages"
     set targetService to 1st service whose service type = iMessage
     set theChat to make new text chat with properties {participants:{%PARTS%}}
     send (system attribute "IMSG_TEXT") to theChat
 end tell
 """.replace("%PARTS%", parts)
-        env = os.environ.copy(); env["IMSG_TEXT"] = text
-        print(f"[IMSG-GROUP] starting a group with {len(recipients)} people: trying make new text chat", flush=True)
-        rc, err = self._osascript(script, timeout=15, env=env)
-        if rc == 0:
-            found = self._wait_for_group(db_path, recipients, find_group_chat, exclude=exclude)
-            if found:
-                print(f"[IMSG-GROUP] make new text chat created {found!r}", flush=True)
-                return True, found, ""
-            attempts.append("make new text chat: rc=0 but no chat appeared")
+            env = os.environ.copy(); env["IMSG_TEXT"] = text
+            rc, err = self._osascript(script, timeout=15, env=env)
+            if rc == 0 or "-1728" not in err:
+                # It may have sent (a timeout included): look before anything else.
+                found = self._wait_for_group(db_path, recipients, since)
+                if found:
+                    print(f"[IMSG-GROUP] make new text chat sent in {found!r}", flush=True)
+                    return True, found, ""
+                attempts.append("make new text chat: " + (err[:160] or "rc=0 but no message appeared"))
+                if rc != 0:
+                    # Not a clean "can't": it may still land; never send twice.
+                    return False, None, attempts[-1]
+            else:
+                attempts.append(f"make new text chat: {err[:160]}")
         else:
-            attempts.append(f"make new text chat: {err[:160]}")
+            attempts.append("Messages on this macOS has no scripting command to start a group")
         print(f"[IMSG-GROUP] {attempts[-1]}; trying the compose window", flush=True)
 
-        # 2. compose URL + Return
+        # 2. compose URL + Return, after checking it can work at all
+        blocker = self._ui_send_blocker()
+        if blocker:
+            attempts.append(blocker)
+            print("[IMSG-GROUP] " + " | ".join(attempts), flush=True)
+            return False, None, " | ".join(attempts)
         from urllib.parse import quote
         url = "sms:" + ",".join(recipients) + "?body=" + quote(text, safe="")
         script2 = """
@@ -313,17 +460,43 @@ delay 2.5
 tell application "System Events" to tell process "Messages" to keystroke return
 """.replace("%URL%", _as_str(url))
         rc, err = self._osascript(script2, timeout=20)
-        if rc != 0:
-            attempts.append(f"compose URL: {err[:160]}")
-            print("[IMSG-GROUP] " + " | ".join(attempts), flush=True)
-            return False, None, " | ".join(attempts)
-        found = self._wait_for_group(db_path, recipients, find_group_chat, timeout=8.0, exclude=exclude)
+        # Even a failed or hung script may have pressed Return: check chat.db.
+        found = self._wait_for_group(db_path, recipients, since, timeout=8.0)
         if found:
-            print(f"[IMSG-GROUP] compose window created {found!r}", flush=True)
+            print(f"[IMSG-GROUP] compose window sent in {found!r}", flush=True)
             return True, found, ""
-        attempts.append("compose URL: sent Return but no matching group appeared in chat.db")
+        attempts.append(f"compose URL: {err[:160]}" if rc != 0 else
+                        "compose URL: pressed Return but no message to these people appeared in chat.db")
         print("[IMSG-GROUP] " + " | ".join(attempts), flush=True)
         return False, None, " | ".join(attempts)
+
+    def _ui_send_blocker(self) -> str | None:
+        """Why pressing Return in Messages can't work right now, or None."""
+        if _screen_locked():
+            return "the Mac's screen is locked, so the bridge can't press Send in Messages"
+        rc, out, err = self._osascript_out('tell application "System Events" to get UI elements enabled', timeout=4)
+        if rc != 0 and "did not respond" in err:
+            return ("the bridge's python isn't allowed to control System Events yet (an unanswered permission "
+                    "prompt on the Mac; or System Settings > Privacy & Security > Automation > python3.14 > "
+                    "System Events)")
+        if rc != 0:
+            return f"System Events refused the bridge: {err[:160]}"
+        if out.strip() != "true":
+            return ("the bridge's python lacks Accessibility (System Settings > Privacy & Security > "
+                    "Accessibility: add and enable python3.14 from the bridge's runtime/bin)")
+        return None
+
+    @staticmethod
+    def _osascript_out(script: str, timeout: float) -> tuple[int, str, str]:
+        """Run an AppleScript; (returncode, stdout, stderr), never raising."""
+        try:
+            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 1, "", f"Messages did not respond within {timeout:.0f}s"
+        except OSError as e:
+            return 1, "", f"could not run osascript: {e}"
+        return res.returncode, res.stdout, res.stderr.strip() or (
+            f"osascript exited {res.returncode}" if res.returncode else "")
 
     @staticmethod
     def _osascript(script: str, timeout: float, env: dict | None = None) -> tuple[int, str]:
@@ -340,17 +513,16 @@ tell application "System Events" to tell process "Messages" to keystroke return
         return res.returncode, res.stderr.strip() or (f"osascript exited {res.returncode}" if res.returncode else "")
 
     @staticmethod
-    def _wait_for_group(db_path: str, recipients: list[str], find_group_chat, timeout: float = 6.0,
-                        exclude: str | None = None) -> str | None:
-        # `exclude`: a stale group with the same members that Messages no
-        # longer has; matching it would claim success for a send that failed.
+    def _wait_for_group(db_path: str, recipients: list[str], since_rowid: int,
+                        timeout: float = 6.0) -> str | None:
+        """The group (exactly `recipients`) that got a message from us after
+        `since_rowid`, polling chat.db until `timeout`; None if none did."""
         deadline = time.time() + timeout
-        while time.time() < deadline:
-            g = find_group_chat(db_path, recipients)
-            if g and g[0] != exclude:
-                return g[0]
+        while True:
+            found = _group_sent_since(db_path, recipients, since_rowid)
+            if found or time.time() >= deadline:
+                return found
             time.sleep(0.5)
-        return None
 
     def _run_applescript(self, script: str, env_text: str | None = None, env_file: str | None = None) -> bool:
         env = os.environ.copy()

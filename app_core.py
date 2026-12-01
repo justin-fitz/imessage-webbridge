@@ -48,19 +48,39 @@ class AppCore:
         """Hand a message to Messages.app. Returns (ok, error); `error` is the
         reason a send was rejected, so the UI can say so instead of showing a
         message as sent when it never left the Mac."""
+        ok, err, _ = self.send_to_imessage_ex(chat_identifier, chat_style, text=text, file_path=file_path)
+        return ok, err
+
+    def send_to_imessage_ex(self, chat_identifier: str, chat_style: int, text: str | None = None,
+                            file_path: str | None = None) -> tuple[bool, str, str | None]:
+        """send_to_imessage, plus the chat_identifier the message really went
+        to when it isn't `chat_identifier` (a group Messages only has under
+        another id), else None."""
         service, chat_guids = self._chat_route(chat_identifier, chat_style)
-        ok, errors = True, []
+        route = {"service": service, "chat_guids": chat_guids}
+        if chat_style == 43:
+            # Lets the sender find the group in Messages by who is in it when
+            # Messages doesn't answer to chat.db's id for it.
+            from contacts import get_group_members
+            route["members"] = get_group_members(self.config.imessage.db_path, chat_identifier)
+        ok, errors, sent_to = True, [], None
         if file_path:
-            if not self.sender.send_file(chat_identifier, chat_style, file_path, service=service, chat_guids=chat_guids):
+            if not self.sender.send_file(chat_identifier, chat_style, file_path, **route):
                 ok = False
                 errors.append(f"attachment: {self.sender.last_error or 'send failed'}")
-            self._mark_sent(chat_identifier, None, os.path.basename(file_path))
+            sent_to = sent_to or self._redirected(chat_identifier)
+            self._mark_sent(sent_to or chat_identifier, None, os.path.basename(file_path))
         if text:
-            if not self.sender.send_text(chat_identifier, chat_style, text, service=service, chat_guids=chat_guids):
+            if not self.sender.send_text(chat_identifier, chat_style, text, **route):
                 ok = False
                 errors.append(self.sender.last_error or "send failed")
-            self._mark_sent(chat_identifier, text, None)
-        return ok, "; ".join(str(e) for e in errors)
+            sent_to = sent_to or self._redirected(chat_identifier)
+            self._mark_sent(sent_to or chat_identifier, text, None)
+        return ok, "; ".join(str(e) for e in errors), sent_to
+
+    def _redirected(self, chat_identifier: str) -> str | None:
+        to = getattr(self.sender, "sent_to", None)
+        return to if isinstance(to, str) and to and to != chat_identifier else None
 
     def _chat_route(self, chat_identifier: str, chat_style: int) -> tuple[str | None, list[str]]:
         """Resolve (service, chat guids) for a chat.
