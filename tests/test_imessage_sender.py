@@ -174,7 +174,7 @@ def test_send_text_falls_back_to_chat_guid(mock_run):
     mock_run.side_effect = [MagicMock(returncode=1, stderr="bad service", stdout=""),
                             MagicMock(returncode=0, stderr="", stdout="")]
     sender = IMessageSender()
-    assert sender.send_text("+15551234567", 45, "hi", service="RCS", chat_guid="RCS;-;+15551234567") is True
+    assert sender.send_text("+15551234567", 45, "hi", service="RCS", chat_guids=["RCS;-;+15551234567"]) is True
     script = mock_run.call_args_list[1][0][0][2]
     assert 'chat id "RCS;-;+15551234567"' in script
     assert mock_run.call_args_list[1][1]["env"]["IMSG_TEXT"] == "hi"
@@ -185,7 +185,7 @@ def test_send_text_fallback_failure_reports_both(mock_run):
     mock_run.side_effect = [MagicMock(returncode=1, stderr="first", stdout=""),
                             MagicMock(returncode=1, stderr="second", stdout="")]
     sender = IMessageSender()
-    assert sender.send_text("+15551234567", 45, "hi", chat_guid="SMS;-;+15551234567") is False
+    assert sender.send_text("+15551234567", 45, "hi", chat_guids=["SMS;-;+15551234567"]) is False
     assert "first" in sender.last_error and "second" in sender.last_error
 
 
@@ -193,7 +193,7 @@ def test_send_text_fallback_failure_reports_both(mock_run):
 def test_send_text_rejects_malformed_chat_guid(mock_run):
     mock_run.return_value = MagicMock(returncode=1, stderr="nope", stdout="")
     sender = IMessageSender()
-    assert sender.send_text("+15551234567", 45, "hi", chat_guid='x" & do shell script "evil') is False
+    assert sender.send_text("+15551234567", 45, "hi", chat_guids=['x" & do shell script "evil']) is False
     assert mock_run.call_count == 1  # no fallback attempted
 
 
@@ -210,3 +210,55 @@ def test_failed_staging_leaves_nothing_behind(_no_real_staging):
     from imessage_sender import _stage_for_applescript
     assert _stage_for_applescript("/nonexistent/photo.jpg") == "/nonexistent/photo.jpg"
     assert os.listdir(_no_real_staging) == []
+
+
+_NOT_FOUND = ("51:88: execution error: Messages got an error: "
+              "Can’t get chat id \"any;+;chat81402983115552777\". (-1728)")
+
+
+@patch("imessage_sender.subprocess.run")
+def test_group_send_uses_chat_db_guid_first(mock_run):
+    """A group stored as "iMessage;+;chat…" must be addressed by that guid, not "any;+;"."""
+    mock_run.return_value = MagicMock(returncode=0, stderr="", stdout="")
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi",
+                            chat_guids=["iMessage;+;chat81402983115552777"]) is True
+    assert mock_run.call_count == 1
+    assert 'chat id "iMessage;+;chat81402983115552777"' in mock_run.call_args[0][0][2]
+
+
+@patch("imessage_sender.subprocess.run")
+def test_group_send_tries_prefixes_after_not_found(mock_run):
+    """-1728 (chat not found) moves on to the next guid form."""
+    mock_run.side_effect = [MagicMock(returncode=1, stderr=_NOT_FOUND, stdout=""),
+                            MagicMock(returncode=0, stderr="", stdout="")]
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi") is True
+    scripts = [c[0][0][2] for c in mock_run.call_args_list]
+    assert 'chat id "any;+;chat81402983115552777"' in scripts[0]
+    assert 'chat id "iMessage;+;chat81402983115552777"' in scripts[1]
+
+
+@patch("imessage_sender.subprocess.run")
+def test_group_send_stops_on_other_errors(mock_run):
+    """Any error other than not-found might mean it sent; never retry and double it."""
+    mock_run.return_value = MagicMock(returncode=1, stderr="Messages got an error (-1708)", stdout="")
+    sender = IMessageSender()
+    assert sender.send_text("chat123abc", 43, "hi") is False
+    assert mock_run.call_count == 1
+
+
+@patch("imessage_sender.subprocess.run")
+def test_group_send_all_not_found(mock_run):
+    mock_run.return_value = MagicMock(returncode=1, stderr=_NOT_FOUND, stdout="")
+    sender = IMessageSender()
+    assert sender.send_text("chat81402983115552777", 43, "hi") is False
+    assert mock_run.call_count == 4  # any / iMessage / SMS / RCS
+    assert "-1728" in sender.last_error and "no chat for this group" in sender.last_error
+
+
+def test_wait_for_group_skips_stale_group():
+    calls = iter([("chatOLD", 43), ("chatOLD", 43), ("chatNEW", 43)])
+    found = IMessageSender._wait_for_group("db", ["a", "b"], lambda db, r: next(calls),
+                                           timeout=5.0, exclude="chatOLD")
+    assert found == "chatNEW"

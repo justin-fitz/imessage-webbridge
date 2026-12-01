@@ -48,42 +48,47 @@ class AppCore:
         """Hand a message to Messages.app. Returns (ok, error); `error` is the
         reason a send was rejected, so the UI can say so instead of showing a
         message as sent when it never left the Mac."""
-        service, chat_guid = self._chat_route(chat_identifier, chat_style)
+        service, chat_guids = self._chat_route(chat_identifier, chat_style)
         ok, errors = True, []
         if file_path:
-            if not self.sender.send_file(chat_identifier, chat_style, file_path, service=service):
+            if not self.sender.send_file(chat_identifier, chat_style, file_path, service=service, chat_guids=chat_guids):
                 ok = False
                 errors.append(f"attachment: {self.sender.last_error or 'send failed'}")
             self._mark_sent(chat_identifier, None, os.path.basename(file_path))
         if text:
-            if not self.sender.send_text(chat_identifier, chat_style, text, service=service, chat_guid=chat_guid):
+            if not self.sender.send_text(chat_identifier, chat_style, text, service=service, chat_guids=chat_guids):
                 ok = False
                 errors.append(self.sender.last_error or "send failed")
             self._mark_sent(chat_identifier, text, None)
         return ok, "; ".join(str(e) for e in errors)
 
-    def _chat_route(self, chat_identifier: str, chat_style: int) -> tuple[str | None, str | None]:
-        """Resolve (service, chat guid) for a 1:1 chat.
+    def _chat_route(self, chat_identifier: str, chat_style: int) -> tuple[str | None, list[str]]:
+        """Resolve (service, chat guids) for a chat.
 
-        The service (iMessage/SMS/RCS) matters because an SMS-only recipient
-        MUST be addressed on the SMS service or the send silently fails (see
-        IMessageSender._send_to_buddy).  The guid is the existing thread's id,
-        used as a fallback route.  Group chats (style 43) are addressed by chat
-        id and need neither.  Prefer the chat row; fall back to the handle's
-        service.
+        The guids are chat.db's ids for this thread, most recently active
+        first; Messages' `chat id` only accepts an exact one (a group may be
+        "iMessage;+;chat…" or "SMS;+;chat…", not the "any;+;chat…" guess).
+        The service (iMessage/SMS/RCS) matters for 1:1 chats, because an
+        SMS-only recipient MUST be addressed on the SMS service or the send
+        silently fails (see IMessageSender._send_to_buddy); groups are
+        addressed by guid and get None.  Prefer the chat row; fall back to the
+        handle's service.
         """
-        if chat_style == 43:
-            return None, None
         try:
             import sqlite3
             conn = sqlite3.connect(f"file:{self.config.imessage.db_path}?mode=ro", uri=True)
             try:
-                row = conn.execute(
-                    "SELECT service_name, guid FROM chat WHERE chat_identifier=? "
-                    "ORDER BY ROWID DESC LIMIT 1",
+                rows = conn.execute(
+                    """SELECT c.service_name, c.guid FROM chat c
+                       WHERE c.chat_identifier = ?
+                       ORDER BY (SELECT MAX(j.message_id) FROM chat_message_join j
+                                 WHERE j.chat_id = c.ROWID) DESC, c.ROWID DESC""",
                     (chat_identifier,),
-                ).fetchone()
-                service, guid = (row[0] or None, row[1] or None) if row else (None, None)
+                ).fetchall()
+                guids = [r[1] for r in rows if r[1]]
+                if chat_style == 43:
+                    return None, guids
+                service = rows[0][0] if rows and rows[0][0] else None
                 if not service:
                     hrow = conn.execute(
                         "SELECT service FROM handle WHERE id=? ORDER BY ROWID DESC LIMIT 1",
@@ -91,12 +96,12 @@ class AppCore:
                     ).fetchone()
                     if hrow and hrow[0]:
                         service = hrow[0]
-                return service, guid
+                return service, guids
             finally:
                 conn.close()
         except Exception as e:
             print(f"Service lookup failed for {chat_identifier}: {e}", flush=True)
-        return None, None
+        return None, []
 
     def latest_message_rowid(self) -> int:
         """Highest message ROWID in chat.db, taken just before a send so the

@@ -130,20 +130,21 @@ class IMessageSender:
         self.last_error = ""
 
     def send_text(self, chat_identifier: str, chat_style: int, text: str, service: str | None = None,
-                  chat_guid: str | None = None) -> bool:
+                  chat_guids: list[str] | None = None) -> bool:
         self.last_error = ""
         if not _validate_identifier(chat_identifier, chat_style):
             print(f"Invalid chat identifier: {chat_identifier}")
             self.last_error = "invalid chat identifier"
             return False
         if chat_style == 43:
-            return self._send_to_group(chat_identifier, text=text)
+            return self._send_to_group(chat_identifier, text=text, chat_guids=chat_guids)
         if self._send_to_buddy(chat_identifier, text=text, service=service):
             return True
         # Fall back to the existing thread itself, addressed by its chat.db
         # guid, so Messages routes it on whatever service that thread uses.
         # Covers a service keyword this macOS build's AppleScript rejects.
-        if chat_guid and _CHAT_GUID_PATTERN.fullmatch(chat_guid):
+        chat_guid = next((g for g in chat_guids or [] if _CHAT_GUID_PATTERN.fullmatch(g)), None)
+        if chat_guid:
             first_error = self.last_error
             print(f"[IMSG-SEND] participant send failed ({first_error}); retrying via chat id {chat_guid!r}", flush=True)
             script = """
@@ -156,7 +157,8 @@ end tell
             self.last_error = f"{first_error} / via chat id: {self.last_error}"
         return False
 
-    def send_file(self, chat_identifier: str, chat_style: int, file_path: str, service: str | None = None) -> bool:
+    def send_file(self, chat_identifier: str, chat_style: int, file_path: str, service: str | None = None,
+                  chat_guids: list[str] | None = None) -> bool:
         self.last_error = ""
         if not _validate_identifier(chat_identifier, chat_style):
             print(f"Invalid chat identifier: {chat_identifier}")
@@ -173,7 +175,7 @@ end tell
               f"staged_exists={os.path.isfile(tmp_path)}", flush=True)
         try:
             if chat_style == 43:
-                return self._send_to_group(chat_identifier, file_path=tmp_path)
+                return self._send_to_group(chat_identifier, file_path=tmp_path, chat_guids=chat_guids)
             return self._send_to_buddy(chat_identifier, file_path=tmp_path, service=service)
         finally:
             # Defer cleanup of the staged copy.  The AppleScript `send` returns
@@ -217,27 +219,51 @@ end tell
 """.replace("%SERVICE%", svc).replace("%FILE%", _as_str(file_path)).replace("%IDENTIFIER%", _as_str(identifier))
             return self._run_applescript(script, env_file=file_path)
 
-    def _send_to_group(self, chat_identifier: str, text: str | None = None, file_path: str | None = None) -> bool:
-        chat_id = f"any;+;{chat_identifier}"
-        if text is not None:
-            script = """
+    def _send_to_group(self, chat_identifier: str, text: str | None = None, file_path: str | None = None,
+                       chat_guids: list[str] | None = None) -> bool:
+        # Messages resolves `chat id` only by the thread's exact guid, whose
+        # prefix is the service it was created on ("iMessage;+;chat…",
+        # "SMS;+;chat…", "RCS;+;chat…") or "any;+;chat…" on newer builds.
+        # Guessing "any;" fails with -1728 ("Can't get chat id") for a group
+        # stored under a service prefix, so try chat.db's own guids first and
+        # then each prefix.  Only move on when the chat wasn't found: any other
+        # error may mean Messages took the message, and a retry would double it.
+        candidates = [g for g in chat_guids or [] if _CHAT_GUID_PATTERN.fullmatch(g)]
+        for prefix in ("any", "iMessage", "SMS", "RCS"):
+            candidates.append(f"{prefix};+;{chat_identifier}")
+        candidates = list(dict.fromkeys(candidates))
+        errors = []
+        for chat_id in candidates:
+            if text is not None:
+                script = """
 tell application "Messages"
     set targetChat to chat id "%CHAT_ID%"
     send (system attribute "IMSG_TEXT") to targetChat
 end tell
 """.replace("%CHAT_ID%", _as_str(chat_id))
-            return self._run_applescript(script, env_text=text)
-        else:
-            # File path must be a literal (see _send_to_buddy).
-            script = """
+                ok = self._run_applescript(script, env_text=text)
+            else:
+                # File path must be a literal (see _send_to_buddy).
+                script = """
 tell application "Messages"
     set targetChat to chat id "%CHAT_ID%"
     send (POSIX file "%FILE%") to targetChat
 end tell
 """.replace("%CHAT_ID%", _as_str(chat_id)).replace("%FILE%", _as_str(file_path))
-            return self._run_applescript(script, env_file=file_path)
+                ok = self._run_applescript(script, env_file=file_path)
+            if ok:
+                if errors:
+                    print(f"[IMSG-SEND] group {chat_identifier!r} sent via {chat_id!r}", flush=True)
+                return True
+            errors.append(self.last_error)
+            if "-1728" not in self.last_error:
+                break
+        self.last_error = errors[-1] if len(errors) == 1 else (
+            f"Messages has no chat for this group (tried {len(errors)} ids): {errors[-1]}")
+        return False
 
-    def create_group_and_send(self, recipients: list[str], text: str, db_path: str) -> tuple[bool, str | None, str]:
+    def create_group_and_send(self, recipients: list[str], text: str, db_path: str,
+                              exclude: str | None = None) -> tuple[bool, str | None, str]:
         """Start a NEW group thread with `recipients` by sending `text` to it.
 
         Messages has no reliable scripting call for this, so try in order:
@@ -266,7 +292,7 @@ end tell
         env = os.environ.copy(); env["IMSG_TEXT"] = text
         res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15, env=env)
         if res.returncode == 0:
-            found = self._wait_for_group(db_path, recipients, find_group_chat)
+            found = self._wait_for_group(db_path, recipients, find_group_chat, exclude=exclude)
             if found:
                 return True, found, ""
             attempts.append("make new text chat: rc=0 but no chat appeared")
@@ -288,7 +314,7 @@ tell application "System Events" to tell process "Messages" to keystroke return
             attempts.append(f"compose URL: {res.stderr.strip()[:160]}")
             print("[IMSG-GROUP] " + " | ".join(attempts), flush=True)
             return False, None, " | ".join(attempts)
-        found = self._wait_for_group(db_path, recipients, find_group_chat, timeout=8.0)
+        found = self._wait_for_group(db_path, recipients, find_group_chat, timeout=8.0, exclude=exclude)
         if found:
             return True, found, ""
         attempts.append("compose URL: sent Return but no matching group appeared in chat.db")
@@ -296,11 +322,14 @@ tell application "System Events" to tell process "Messages" to keystroke return
         return False, None, " | ".join(attempts)
 
     @staticmethod
-    def _wait_for_group(db_path: str, recipients: list[str], find_group_chat, timeout: float = 6.0) -> str | None:
+    def _wait_for_group(db_path: str, recipients: list[str], find_group_chat, timeout: float = 6.0,
+                        exclude: str | None = None) -> str | None:
+        # `exclude`: a stale group with the same members that Messages no
+        # longer has; matching it would claim success for a send that failed.
         deadline = time.time() + timeout
         while time.time() < deadline:
             g = find_group_chat(db_path, recipients)
-            if g:
+            if g and g[0] != exclude:
                 return g[0]
             time.sleep(0.5)
         return None

@@ -471,7 +471,7 @@ class TestAppCoreSend:
             core = AppCore(config)
         core.sender = MagicMock()
         core.send_to_imessage("+15551234567", 45, text="hello")
-        core.sender.send_text.assert_called_once_with("+15551234567", 45, "hello", service=None, chat_guid=None)
+        core.sender.send_text.assert_called_once_with("+15551234567", 45, "hello", service=None, chat_guids=[])
 
     def test_send_text_reports_failure(self, tmp_path):
         config = _make_config(tmp_path)
@@ -490,8 +490,10 @@ class TestAppCoreSend:
         conn.commit()
         with patch("app_core.IMessageReader"):
             core = AppCore(config)
-        assert core._chat_route("+15551234567", 45) == ("SMS", "SMS;-;+15551234567")
-        assert core._chat_route("chat123", 43) == (None, None)
+        conn.execute("UPDATE chat SET guid='iMessage;+;chat123' WHERE ROWID=2")
+        conn.commit()
+        assert core._chat_route("+15551234567", 45) == ("SMS", ["SMS;-;+15551234567"])
+        assert core._chat_route("chat123", 43) == (None, ["iMessage;+;chat123"])
         before = core.latest_message_rowid()
         assert before == 3
         assert core.find_sent_row("+15551234567", before) is None
@@ -518,7 +520,7 @@ class TestAppCoreSend:
             core = AppCore(config)
         core.sender = MagicMock()
         core.send_to_imessage("+15551234567", 45, file_path="/tmp/photo.jpg")
-        core.sender.send_file.assert_called_once_with("+15551234567", 45, "/tmp/photo.jpg", service=None)
+        core.sender.send_file.assert_called_once_with("+15551234567", 45, "/tmp/photo.jpg", service=None, chat_guids=[])
 
     @pytest.mark.asyncio
     async def test_poll_loop_handler_error(self, tmp_path):
@@ -769,6 +771,35 @@ class TestAppEndpoints:
         resp = client.post("/api/messages/new", json={"recipients": ["+15551234567"], "text": "hello"})
         assert resp.status_code == 200
         core.sender.send_text.assert_called_once()
+
+    def test_send_new_message_stale_group_starts_new_one(self, tmp_path):
+        """chat.db has a group with these members, but Messages can't find it
+        (-1728): start a fresh group rather than fail, ignoring the stale one."""
+        client, core = self._make_client(tmp_path)
+        self._login(client)
+        core.sender = MagicMock()
+        core.sender.send_text.return_value = False
+        core.sender.last_error = 'Can’t get chat id "any;+;chat123". (-1728)'
+        core.sender.create_group_and_send.return_value = (True, "chatNEW", "")
+        resp = client.post("/api/messages/new",
+                           json={"recipients": ["+15551234567", "+15559876543"], "text": "hi both"})
+        assert resp.status_code == 200
+        assert resp.json()["chat_identifier"] == "chatNEW"
+        assert resp.json()["created"] is True
+        args, kwargs = core.sender.create_group_and_send.call_args
+        assert args[:2] == (["+15551234567", "+15559876543"], "hi both")
+        assert kwargs["exclude"] == "chat123"
+
+    def test_send_new_message_group_other_error_is_502(self, tmp_path):
+        client, core = self._make_client(tmp_path)
+        self._login(client)
+        core.sender = MagicMock()
+        core.sender.send_text.return_value = False
+        core.sender.last_error = "Messages got an error (-1708)"
+        resp = client.post("/api/messages/new",
+                           json={"recipients": ["+15551234567", "+15559876543"], "text": "hi both"})
+        assert resp.status_code == 502
+        core.sender.create_group_and_send.assert_not_called()
 
     def test_send_new_message_missing_fields(self, tmp_path):
         client, _ = self._make_client(tmp_path)
@@ -1223,7 +1254,7 @@ class TestWebSocketEndpoint:
                 "chat_style": 45,
                 "text": "hello from ws",
             }))
-        core.sender.send_text.assert_called_once_with("+15551234567", 45, "hello from ws", service=None, chat_guid=None)
+        core.sender.send_text.assert_called_once_with("+15551234567", 45, "hello from ws", service=None, chat_guids=[])
 
     def test_ws_send_failure_reported_to_client(self, tmp_path):
         """A send Messages rejects comes back as a failed send_result, not silence."""

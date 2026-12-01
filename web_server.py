@@ -1663,16 +1663,23 @@ def create_app(core: AppCore) -> FastAPI:
         if len(text) > max_msg_len:
             text = text[:max_msg_len]
         created = False
+        stale_group = None
         if len(recipients) > 1:
             group = find_group_chat(core.config.imessage.db_path, recipients)
             if group:
                 chat_id, style = group
                 ok, err = await asyncio.to_thread(core.send_to_imessage, chat_id, style, text=text)
-                if not ok:
+                if not ok and "-1728" not in err:
                     raise HTTPException(status_code=502, detail=f"Messages could not send: {err}")
-            else:
+                if not ok:
+                    # chat.db remembers this group but Messages no longer has it
+                    # (-1728: can't get chat), so start a fresh group instead.
+                    print(f"[IMSG-SEND] group {chat_id!r} unknown to Messages; starting a new group", flush=True)
+                    stale_group, group = chat_id, None
+            if not group:
                 # No such group yet: have Messages create it with the first message.
-                ok, chat_id, err = await asyncio.to_thread(core.sender.create_group_and_send, recipients, text, core.config.imessage.db_path)
+                ok, chat_id, err = await asyncio.to_thread(core.sender.create_group_and_send, recipients, text,
+                                                          core.config.imessage.db_path, exclude=stale_group)
                 if not ok:
                     raise HTTPException(status_code=502, detail=f"Could not start a new group chat: {err}")
                 style, created = 43, True
