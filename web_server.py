@@ -1898,11 +1898,11 @@ def create_app(core: AppCore) -> FastAPI:
                 except Exception:
                     pass
 
-        async def _confirm_send(ws, client_id: str, chat_id: str, chat_style: int, text: str,
-                                before: int, timeout: float = 60.0):
-            # Wait for Messages' final word on the row, not just its existence:
-            # it writes the row as pending and only sets `error` when the send
-            # fails, which for SMS can take ~20s.
+        async def _await_verdict(chat_id: str, before: int, timeout: float = 60.0) -> tuple[bool | None, str, int]:
+            """Wait for Messages' final word on our newest row in `chat_id`, not
+            just its existence: it writes the row as pending and only sets
+            `error` when the send fails, which for SMS can take ~20s.
+            Returns (ok, error, rowid); ok is None if the check itself failed."""
             deadline = time.time() + timeout
             found = None
             while time.time() < deadline:
@@ -1911,28 +1911,30 @@ def create_app(core: AppCore) -> FastAPI:
                     found = await _asyncio.to_thread(core.find_sent_row, chat_id, before)
                 except Exception as e:
                     print(f"[IMSG-SEND] confirm query failed: {e}", flush=True)
-                    return
+                    return None, "", 0
                 if not found:
                     continue
                 rowid, code, settled = found
                 if code:
-                    await _send_result(ws, client_id, chat_id, False,
-                                       f"Messages reported error {code} (message {rowid})", rowid=rowid)
-                    return
+                    return False, f"Messages reported error {code} (message {rowid})", rowid
                 if settled:
-                    await _send_result(ws, client_id, chat_id, True, rowid=rowid)
-                    await _echo_sent(ws, chat_id, chat_style, text, rowid)
-                    return
+                    return True, "", rowid
             if found:
                 # Still pending; don't call it failed. The status poller will
                 # flip the bubble to Not Delivered if Messages errors later.
                 print(f"[IMSG-SEND] message {found[0]} to {chat_id!r} still pending after {timeout:.0f}s", flush=True)
-                await _send_result(ws, client_id, chat_id, True, rowid=found[0])
-                await _echo_sent(ws, chat_id, chat_style, text, found[0])
+                return True, "", found[0]
+            return False, ("Messages accepted the send but never recorded it. Check that Messages on the "
+                           "Mac is signed in and, for SMS, that Text Message Forwarding to this Mac is on."), 0
+
+        async def _confirm_send(ws, client_id: str, chat_id: str, chat_style: int, text: str,
+                                before: int, timeout: float = 60.0):
+            ok, error, rowid = await _await_verdict(chat_id, before, timeout)
+            if ok is None:
                 return
-            await _send_result(ws, client_id, chat_id, False,
-                               "Messages accepted the send but never recorded it. Check that Messages on the "
-                               "Mac is signed in and, for SMS, that Text Message Forwarding to this Mac is on.")
+            await _send_result(ws, client_id, chat_id, ok, error, rowid=rowid)
+            if ok:
+                await _echo_sent(ws, chat_id, chat_style, text, rowid)
 
         ping_task = _asyncio.create_task(_ping_loop())
         try:
@@ -1997,8 +1999,14 @@ def create_app(core: AppCore) -> FastAPI:
                         # fresh group with the same people and move the page to it.
                         moved = await _restart_group(chat_id, text)
                         if isinstance(moved, dict):
-                            await _send_result(ws, client_id, chat_id, True, moved_to=moved)
-                            continue
+                            # A new group appearing isn't proof the message
+                            # went out: check its row like any other send.
+                            new_id = moved["chat_identifier"]
+                            v_ok, v_err, rowid = await _await_verdict(new_id, before)
+                            if v_ok is not False:
+                                await _send_result(ws, client_id, chat_id, True, rowid=rowid, moved_to=moved)
+                                continue
+                            moved = f"the new group {new_id} appeared but {v_err[0].lower()}{v_err[1:]}"
                         err = f"{err}; starting a new group with the same people also failed: {moved}"
                     if not (f_ok and ok):
                         await _send_result(ws, client_id, chat_id, False, "; ".join(e for e in (f_err, err) if e))

@@ -1397,6 +1397,8 @@ class TestWebSocketEndpoint:
         core.sender.send_text.return_value = False
         core.sender.last_error = 'Can’t get chat id "RCS;+;chat123". (-1728)'
         core.sender.create_group_and_send.return_value = (True, "chatNEW", "")
+        real_find = core.find_sent_row
+        core.find_sent_row = lambda cid, before: (10, 0, True) if cid == "chatNEW" else real_find(cid, before)
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "send", "chat_identifier": "chat123", "chat_style": 43,
                                      "text": "hi both", "client_id": "c9"}))
@@ -1409,6 +1411,26 @@ class TestWebSocketEndpoint:
         args, kwargs = core.sender.create_group_and_send.call_args
         assert sorted(args[0]) == ["+15551234567", "+15559876543"] and args[1] == "hi both"
         assert kwargs["exclude"] == "chat123"
+
+    def test_ws_restarted_group_send_that_fails_is_reported(self, tmp_path):
+        """The new group appearing isn't enough: if its message errors, say so."""
+        client, core = self._make_client(tmp_path)
+        token = self._get_session(client)
+        client.cookies.set("session", token)
+        core.sender = MagicMock()
+        core.sender.send_text.return_value = False
+        core.sender.last_error = 'Can’t get chat id "RCS;+;chat123". (-1728)'
+        core.sender.create_group_and_send.return_value = (True, "chatNEW", "")
+        core.find_sent_row = lambda cid, before: (10, 22, False) if cid == "chatNEW" else None
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "send", "chat_identifier": "chat123", "chat_style": 43,
+                                     "text": "hi both", "client_id": "c10"}))
+            while True:
+                data = json.loads(ws.receive_text())
+                if data.get("type") == "send_result":
+                    break
+        assert data["ok"] is False and "moved_to" not in data
+        assert "chatNEW" in data["error"] and "error 22" in data["error"]
 
     def test_ws_unknown_chat_ignored(self, tmp_path):
         """Message to unknown chat is ignored."""
