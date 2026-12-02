@@ -1727,6 +1727,33 @@ def create_app(core: AppCore) -> FastAPI:
             _set_read_horizon(chat_identifier, max_rowid)
         return {"ok": True}
 
+    _client_log_times: list[float] = []
+
+    @app.post("/api/client-log")
+    async def client_log(request: Request, session: str | None = Cookie(default=None, alias="session")):
+        """A signed-in page reporting a problem it hit (a load that never
+        finished, a script error), so it shows up in the bridge's log."""
+        if password and not _valid_session(session):
+            raise HTTPException(status_code=401)
+        now = time.time()
+        _client_log_times[:] = [t for t in _client_log_times if now - t < 60]
+        if len(_client_log_times) >= 30:
+            return {"ok": False}
+        _client_log_times.append(now)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        def clean(v, n):
+            return "".join(ch if ch.isprintable() else " " for ch in str(v))[:n]
+        print(f"[IMSG-PAGE] build={clean(body.get('build', '?'), 8)} chat=…{clean(body.get('chat', ''), 6)} "
+              f"online={clean(body.get('online', '?'), 5)} hidden={clean(body.get('hidden', '?'), 5)} "
+              f"{clean(body.get('msg', ''), 600)}", flush=True)
+        return {"ok": True}
+
     @app.get("/api/attachments/{token}/{filename}")
     async def serve_attachment(token: str, filename: str, session: str | None = Cookie(default=None, alias="session")):
         if password and not _valid_session(session):

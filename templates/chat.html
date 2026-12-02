@@ -1007,12 +1007,34 @@ function setStatus(connected, text) {
 
 // fetch + JSON for the bridge's own API. Returns null on any failure. A 401
 // means the session is over, which is handled in exactly one place.
+// Tell the bridge about a problem on this page, so it lands in its log.
+// (Otherwise a page stuck on someone's phone leaves no trace anywhere.)
+let pageReports = 0;
+function reportProblem(what) {
+  if (pageReports++ >= 20) return;
+  try {
+    fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+      body: JSON.stringify({ msg: String(what).slice(0, 600), build: _BUILD, chat: state.chatId ? String(state.chatId).slice(-6) : '',
+                             online: navigator.onLine, hidden: document.hidden }) }).catch(() => {});
+  } catch (_) {}
+}
+window.addEventListener('error', (e) => reportProblem(`error: ${e.message} @${(e.filename || '').split('/').pop()}:${e.lineno}`));
+window.addEventListener('unhandledrejection', (e) => reportProblem(`rejection: ${(e.reason && (e.reason.stack || e.reason.message)) || e.reason}`));
+
+// A request that never answers must not leave the page waiting forever.
+const API_TIMEOUT_MS = 20000;
 async function api(url, opts) {
   let r;
-  try { r = await fetch(url, opts); } catch (_) { return null; }
-  if (r.status === 401) { sessionLost(); return null; }
-  if (!r.ok) return null;
-  try { return await r.json(); } catch (_) { return null; }
+  const started = Date.now();
+  try {
+    r = await fetch(url, Object.assign({ signal: AbortSignal.timeout(API_TIMEOUT_MS) }, opts));
+    if (r.status === 401) { sessionLost(); return null; }
+    if (!r.ok) { if (r.status >= 500) reportProblem(`api ${r.status} ${url.split('?')[0].slice(0, 60)}`); return null; }
+    return await r.json();
+  } catch (e) {
+    if (Date.now() - started >= API_TIMEOUT_MS - 500) reportProblem(`api timeout ${url.split('?')[0].slice(0, 60)}`);
+    return null;
+  }
 }
 
 // 'ok' | 'expired' | 'unreachable'. A dropped socket looks the same whether
@@ -1457,14 +1479,42 @@ async function loadOpenChat() {
   }
   state.msgOffset = messages.length;
   state.hasMore = messages.length >= 100;
-  el.innerHTML = '';
-  el.appendChild(buildMessageNodes(messages).frag);
+  try {
+    const nodes = buildMessageNodes(messages).frag;
+    el.innerHTML = '';
+    el.appendChild(nodes);
+  } catch (e) {
+    // One message the page can't draw must not leave "Loading…" up forever.
+    reportProblem(`render failed: ${e && (e.stack || e.message)}`);
+    el.innerHTML = '<div class="msgs-note">Couldn\'t show this conversation. <a href="#" id="msgs-retry">Try again</a></div>';
+    const retry = document.getElementById('msgs-retry');
+    if (retry) retry.addEventListener('click', (ev) => { ev.preventDefault(); loadOpenChat(); });
+    return;
+  }
   showLastStatus();
   updateFocusBanner();
   scrollMessagesToEnd();
   // Persist read horizon so unread badges don't reappear on page reload.
   markRead(chatId, Math.max(0, ...messages.map(m => m.rowid || 0)));
 }
+
+// Safety net: a conversation still saying "Loading…" long after it was opened
+// means a load was dropped somewhere. Say so in the bridge's log and load it again.
+let loadingSince = 0, loadingRetried = '';
+setInterval(() => {
+  const el = document.getElementById('messages');
+  const note = el && el.querySelector('.msgs-note');
+  const loading = !!(note && note.textContent === 'Loading…' && state.chatId && !el.querySelector('.msg'));
+  if (!loading) { loadingSince = 0; return; }
+  if (!loadingSince) { loadingSince = Date.now(); return; }
+  if (Date.now() - loadingSince < 8000) return;
+  loadingSince = 0;
+  const key = state.chatId + ':' + Math.floor(Date.now() / 60000);
+  if (loadingRetried === key) return;      // at most one automatic retry a minute per conversation
+  loadingRetried = key;
+  reportProblem('stuck on Loading for 8s; loading again');
+  loadOpenChat();
+}, 2000);
 
 // What a bubble shows, apart from its delivery status. Attachment links are
 // left out: the server hands out fresh ones on every load.

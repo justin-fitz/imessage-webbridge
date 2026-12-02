@@ -813,6 +813,16 @@ class TestAppEndpoints:
         assert resp.status_code == 502
         core.sender.create_group_and_send.assert_not_called()
 
+    def test_client_log_needs_a_session_and_prints_one_clean_line(self, tmp_path, capsys):
+        client, _ = self._make_client(tmp_path)
+        assert client.post("/api/client-log", json={"msg": "x"}).status_code == 401
+        self._login(client)
+        resp = client.post("/api/client-log", json={"msg": "stuck on Loading\n[IMSG-SEND] forged", "build": "135",
+                                                    "chat": "686336", "online": True, "hidden": False})
+        assert resp.status_code == 200
+        lines = [l for l in capsys.readouterr().out.splitlines() if "IMSG-PAGE" in l]
+        assert len(lines) == 1 and lines[0].startswith("[IMSG-PAGE] build=135") and "stuck on Loading" in lines[0]
+
     def test_send_new_message_missing_fields(self, tmp_path):
         client, _ = self._make_client(tmp_path)
         self._login(client)
