@@ -199,3 +199,70 @@ def test_attachments_without_mime_type_skipped(mock_db):
     conn.commit()
     messages = reader.poll()
     assert len(messages[0].attachments) == 0
+
+
+# --- rows seen while Messages is still writing them -------------------------
+
+def _raw(db_path, sql, *args):
+    conn = sqlite3.connect(db_path)
+    conn.execute(sql, args)
+    conn.commit()
+    conn.close()
+
+
+def test_poll_waits_for_a_message_not_yet_linked_to_its_chat(tmp_path, monkeypatch):
+    """Messages writes the message row before its chat link. A later message
+    that is already linked must not carry the watermark past the earlier one."""
+    import imessage_reader
+    db_path = str(tmp_path / "chat.db")
+    _create_mock_chatdb(db_path)
+    cmap = ChannelMap(str(tmp_path / "bridge.db"))
+    reader = IMessageReader(db_path, cmap)
+    start = reader.last_seen_rowid
+    _raw(db_path, "INSERT INTO chat (ROWID, chat_identifier, display_name, style) VALUES (900, '+15550001111', '', 45)")
+    a, b = start + 1, start + 2
+    _raw(db_path, "INSERT INTO message (ROWID, text, date) VALUES (?, 'first', 0)", a)       # link not written yet
+    _raw(db_path, "INSERT INTO message (ROWID, text, date) VALUES (?, 'second', 0)", b)
+    _raw(db_path, "INSERT INTO chat_message_join VALUES (900, ?)", b)
+    assert reader.poll() == [] and reader.last_seen_rowid == start
+    _raw(db_path, "INSERT INTO chat_message_join VALUES (900, ?)", a)
+    assert [m.text for m in reader.poll()] == ["first", "second"]
+    assert reader.last_seen_rowid == b and reader.poll() == []
+
+
+def test_poll_waits_for_a_body_then_gives_up_waiting(tmp_path, monkeypatch):
+    import imessage_reader
+    db_path = str(tmp_path / "chat.db")
+    _create_mock_chatdb(db_path)
+    reader = IMessageReader(db_path, ChannelMap(str(tmp_path / "bridge.db")))
+    a = reader.last_seen_rowid + 1
+    _raw(db_path, "INSERT INTO chat (ROWID, chat_identifier, display_name, style) VALUES (900, '+15550001111', '', 45)")
+    _raw(db_path, "INSERT INTO message (ROWID, text, date) VALUES (?, NULL, 0)", a)           # body not written yet
+    _raw(db_path, "INSERT INTO chat_message_join VALUES (900, ?)", a)
+    assert reader.poll() == []
+    _raw(db_path, "UPDATE message SET text = 'now here' WHERE ROWID = ?", a)
+    assert [m.text for m in reader.poll()] == ["now here"]
+    # A row that stays empty is delivered as it is once the wait is over.
+    b = a + 1
+    _raw(db_path, "INSERT INTO message (ROWID, text, date) VALUES (?, NULL, 0)", b)
+    _raw(db_path, "INSERT INTO chat_message_join VALUES (900, ?)", b)
+    assert reader.poll() == []
+    monkeypatch.setattr(imessage_reader, "UNFINISHED_ROW_WAIT", 0.0)
+    assert [m.rowid for m in reader.poll()] == [b]
+
+
+def test_poll_moves_past_a_message_that_never_gets_a_chat(tmp_path, monkeypatch):
+    import imessage_reader
+    db_path = str(tmp_path / "chat.db")
+    _create_mock_chatdb(db_path)
+    cmap = ChannelMap(str(tmp_path / "bridge.db"))
+    reader = IMessageReader(db_path, cmap)
+    a, b = reader.last_seen_rowid + 1, reader.last_seen_rowid + 2
+    _raw(db_path, "INSERT INTO chat (ROWID, chat_identifier, display_name, style) VALUES (900, '+15550001111', '', 45)")
+    _raw(db_path, "INSERT INTO message (ROWID, text, date) VALUES (?, 'orphan', 0)", a)
+    _raw(db_path, "INSERT INTO message (ROWID, text, date) VALUES (?, 'after', 0)", b)
+    _raw(db_path, "INSERT INTO chat_message_join VALUES (900, ?)", b)
+    assert reader.poll() == []
+    monkeypatch.setattr(imessage_reader, "UNFINISHED_ROW_WAIT", 0.0)
+    assert [m.text for m in reader.poll()] == ["after"]
+    assert cmap.get_state("last_seen_rowid") == str(b)

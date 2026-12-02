@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 
 from channel_map import ChannelMap
@@ -13,8 +14,8 @@ SELECT m.ROWID, m.text, m.is_from_me, m.date, m.handle_id,
        h.id AS sender_id,
        c.ROWID AS chat_rowid, c.chat_identifier, c.display_name, c.style
 FROM message m
-JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-JOIN chat c ON cmj.chat_id = c.ROWID
+LEFT JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+LEFT JOIN chat c ON cmj.chat_id = c.ROWID
 LEFT JOIN handle h ON m.handle_id = h.ROWID
 WHERE m.ROWID > ?
   AND m.item_type = 0
@@ -31,8 +32,16 @@ WHERE maj.message_id = ?
 """
 
 
+# Messages writes a message in steps: the row first, its link to a chat a
+# moment later (measured: ~50ms), sometimes its body later still. A row seen
+# mid-write is waited for, for at most this long, rather than passed over:
+# moving the watermark past it would lose it from the live feed for good.
+UNFINISHED_ROW_WAIT = 10.0
+
+
 class IMessageReader:
     def __init__(self, db_path: str, channel_map: ChannelMap):
+        self._first_seen_unfinished: dict[int, float] = {}
         self.db_path = db_path
         self.channel_map = channel_map
         self.conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -58,7 +67,24 @@ class IMessageReader:
             pass
         rows = self.conn.execute(MESSAGES_QUERY, (self.last_seen_rowid,)).fetchall()
         messages = []
+        advanced = False
+        now = time.time()
         for row in rows:
+            unlinked = row["chat_identifier"] is None
+            empty = row["text"] is None and not row["attributedBody"] and not row["cache_has_attachments"]
+            if unlinked or empty:
+                first = self._first_seen_unfinished.setdefault(row["ROWID"], now)
+                if now - first < UNFINISHED_ROW_WAIT:
+                    break   # still being written: come back for it, and for everything after it
+                self._first_seen_unfinished.pop(row["ROWID"], None)
+                if unlinked:
+                    # Never got a chat: nothing to show it in. Move on.
+                    print(f"[IMSG-POLL] message {row['ROWID']} never joined a chat; skipping", flush=True)
+                    self.last_seen_rowid = row["ROWID"]
+                    advanced = True
+                    continue
+            else:
+                self._first_seen_unfinished.pop(row["ROWID"], None)
             attachments = []
             if row["cache_has_attachments"]:
                 attachments = self._get_attachments(row["ROWID"])
@@ -82,7 +108,7 @@ class IMessageReader:
             messages.append(msg)
             self.last_seen_rowid = row["ROWID"]
 
-        if messages:
+        if messages or advanced:
             self.channel_map.set_state("last_seen_rowid", str(self.last_seen_rowid))
 
         return messages
