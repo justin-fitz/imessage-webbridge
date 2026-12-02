@@ -282,3 +282,63 @@ def test_create_app_endpoints_use_contact_store(tmp_path):
     messages = resp.json()
     assert len(messages) == 3
     assert messages[0]["text"] == "msg 1"
+
+
+# --- ChangeWatcher -----------------------------------------------------------
+
+def _watch_db(tmp_path):
+    import sqlite3
+    db = str(tmp_path / "watch.db")
+    c = sqlite3.connect(db)
+    c.executescript("""
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT);
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, error INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 0,
+            is_delivered INTEGER DEFAULT 0, date_delivered INTEGER DEFAULT 0, date_read INTEGER DEFAULT 0,
+            is_read INTEGER DEFAULT 0, cache_has_attachments INTEGER DEFAULT 0, date_edited INTEGER DEFAULT 0);
+        INSERT INTO chat VALUES (1, 'chatA'), (2, 'chatB');
+        INSERT INTO message (ROWID, text) VALUES (10, 'a'), (11, 'b');
+        INSERT INTO chat_message_join VALUES (1, 10), (2, 11);
+    """)
+    c.commit(); c.close()
+    return db
+
+
+def _sql(db, statement):
+    import sqlite3
+    c = sqlite3.connect(db); c.execute(statement); c.commit(); c.close()
+
+
+def test_change_watcher_reports_each_kind_of_change(tmp_path):
+    from web_server import ChangeWatcher
+    db = _watch_db(tmp_path)
+    w = ChangeWatcher(db, manager=None)
+    assert w.changed_chats() == set()            # first look only takes stock
+    assert w.changed_chats() == set()            # nothing happened
+    _sql(db, "INSERT INTO message (ROWID, text) VALUES (12, 'new')")
+    assert w.changed_chats() == set()            # written but not yet in a chat
+    _sql(db, "INSERT INTO chat_message_join VALUES (1, 12)")
+    assert w.changed_chats() == {"chatA"}        # a new message
+    _sql(db, "UPDATE message SET date_delivered = 5 WHERE ROWID = 11")
+    assert w.changed_chats() == {"chatB"}        # a delivery receipt
+    _sql(db, "UPDATE message SET error = 22 WHERE ROWID = 12")
+    assert w.changed_chats() == {"chatA"}        # a send error
+    _sql(db, "UPDATE message SET date_edited = 9 WHERE ROWID = 10")
+    assert w.changed_chats() == {"chatA"}        # an edit
+    _sql(db, "UPDATE message SET text = NULL WHERE ROWID = 11")
+    assert w.changed_chats() == {"chatB"}        # an unsend empties the row
+    _sql(db, "DELETE FROM message WHERE ROWID = 11")
+    assert w.changed_chats() == {"chatB"}        # a deleted message
+    assert w.changed_chats() == set()
+
+
+def test_change_watcher_ignores_rows_that_only_aged_out(tmp_path):
+    from web_server import ChangeWatcher
+    db = _watch_db(tmp_path)
+    w = ChangeWatcher(db, manager=None)
+    w.WINDOW = 2
+    w.changed_chats()
+    _sql(db, "INSERT INTO message (ROWID, text) VALUES (12, 'new')")
+    _sql(db, "INSERT INTO chat_message_join VALUES (1, 12)")
+    assert w.changed_chats() == {"chatA"}        # row 10 fell out of the window: not a deletion in chatA... and 12 is new
+

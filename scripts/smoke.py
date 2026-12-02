@@ -128,7 +128,7 @@ def refused_send_is_marked_failed_with_the_reason(t: Ctx):
     assert t.demo.count("is_from_me = 1") == before
 
 
-@known_issue("phase 2: status is pushed per chat, not per message")
+@check
 def message_messages_marks_not_delivered_turns_failed(t: Ctx):
     t.open(C)
     t.send("smoke [error] three")
@@ -156,13 +156,87 @@ def group_conversation_opens(t: Ctx):
     assert len(t.rowids()) == 100
 
 
-@known_issue("phase 2: a scroll event during the first load corrupts the paging offset")
+@check
 def older_messages_load_on_scrolling_up(t: Ctx):
     t.open(B)
     t.page.eval_on_selector("#messages", "el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
     t.page.wait_for_function("() => document.querySelectorAll('#messages .msg[data-rowid]').length > 100", timeout=8000)
     ids = t.rowids()
     assert ids == sorted(ids) and len(set(ids)) == len(ids), "older page is prepended in order, no duplicates"
+
+
+@check
+def message_the_live_feed_missed_appears_in_its_place(t: Ctx):
+    t.open(A)
+    ids = t.rowids()
+    missed = ids[-3] + 5                       # between two messages already on screen: never sent live
+    t.demo.add_message(A, "the one that was skipped", rowid=missed)
+    t.wait_row(missed)
+    now = t.rowids()
+    assert now == sorted(now) and now.index(missed) == len(now) - 3, "inserted where it belongs, not at the end"
+
+
+@check
+def tapback_appears_without_reopening(t: Ctx):
+    t.open(A)
+    target = t.rowids()[-2]
+    t.demo.add_message(A, None, reaction_to=target)
+    t.page.wait_for_selector(f'#messages .msg[data-rowid="{target}"] .reaction', timeout=8000)
+
+
+@check
+def unsent_message_disappears(t: Ctx):
+    t.open(A)
+    rid = t.demo.add_message(A, "about to be unsent")
+    t.wait_row(rid)
+    t.demo.delete_message(rid)
+    t.page.wait_for_selector(f'#messages .msg[data-rowid="{rid}"]', state="detached", timeout=8000)
+    ids = t.rowids()
+    assert ids == sorted(ids) and len(ids) >= 100
+
+
+@check
+def edited_message_updates(t: Ctx):
+    t.open(A)
+    rid = t.demo.add_message(A, "before the edit")
+    t.wait_row(rid)
+    t.demo.run("UPDATE message SET text = 'after the edit', date_edited = date + 1 WHERE ROWID = ?", (rid,))
+    t.page.wait_for_function("id => (document.querySelector(`#messages .msg[data-rowid=\"${id}\"]`) || {textContent: ''})"
+                             ".textContent.includes('after the edit')", arg=rid, timeout=8000)
+
+
+@check
+def delivery_receipt_lands_on_its_own_message(t: Ctx):
+    t.open(C)
+    t.send("receipt one")
+    t.send("receipt two")
+    t.page.wait_for_function("() => [...document.querySelectorAll('#messages .msg.from-me[data-rowid]')]"
+                             ".filter(b => b.textContent.includes('receipt ')).length === 2", timeout=15000)
+    first = t.page.evaluate("() => Number([...document.querySelectorAll('#messages .msg.from-me[data-rowid]')]"
+                            ".find(b => b.textContent.includes('receipt one')).dataset.rowid)")
+    t.demo.run("UPDATE message SET date_delivered = date + 1, is_delivered = 1 WHERE ROWID = ?", (first,))
+    t.page.wait_for_function("id => document.querySelector(`#messages .msg[data-rowid=\"${id}\"]`).dataset.status === 'delivered'",
+                             arg=first, timeout=8000)
+    status_two = t.page.evaluate("() => [...document.querySelectorAll('#messages .msg.from-me[data-rowid]')]"
+                                 ".find(b => b.textContent.includes('receipt two')).dataset.status")
+    assert status_two == "sent", f"the newer message keeps its own status, got {status_two!r}"
+
+
+@check
+def catching_up_keeps_your_place_when_scrolled_up(t: Ctx):
+    t.open(B)
+    t.page.eval_on_selector("#messages", "el => { el.scrollTop = Math.floor(el.scrollHeight / 2); }")
+    t.page.wait_for_timeout(300)
+    seen = t.page.evaluate("""() => { const el = document.getElementById('messages'); const top = el.getBoundingClientRect().top;
+        const b = [...el.querySelectorAll('.msg[data-rowid]')].find(b => b.getBoundingClientRect().top >= top);
+        return {rowid: b.dataset.rowid, y: Math.round(b.getBoundingClientRect().top)}; }""")
+    ids = t.rowids()
+    missed = ids[-4] + 5
+    t.demo.add_message(B, "skipped while reading back", rowid=missed)
+    t.wait_row(missed)
+    y = t.page.evaluate("id => Math.round(document.querySelector(`#messages .msg[data-rowid=\"${id}\"]`).getBoundingClientRect().top)",
+                        seen["rowid"])
+    assert abs(y - seen["y"]) <= 4, f"the message being read moved by {y - seen['y']}px"
 
 
 def _free_port() -> int:

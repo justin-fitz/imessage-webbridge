@@ -1137,7 +1137,21 @@ function connectWS() {
   };
 }
 
+// A live message goes on the end only if it belongs there; one older than
+// what's on screen (delivered late) is placed by a sync instead.
+function appendLive(data) {
+  let newest = 0;
+  document.querySelectorAll('#messages .msg[data-rowid]').forEach(b => { newest = Math.max(newest, Number(b.dataset.rowid)); });
+  if (data.rowid && data.rowid < newest) scheduleSync(0);
+  else appendMessage(data);
+}
+
 function handleServerEvent(data) {
+  if (data.type === 'chat_changed') {
+    // Something about this conversation is different on the server.
+    if (data.chat_identifier === state.chatId) scheduleSync(250);
+    return;
+  }
   if (data.type === 'message') {
     if (data.chat_identifier === state.chatId) {
       const shown = data.rowid && document.querySelector(`#messages .msg[data-rowid="${data.rowid}"]`);
@@ -1146,9 +1160,9 @@ function handleServerEvent(data) {
       } else if (data.is_from_me) {
         // Sent by me. Either it's the bubble this page drew when I hit Send,
         // or I sent it from my phone / another browser and it's new here.
-        if (!adoptPending(data)) appendMessage(data);
+        if (!adoptPending(data)) appendLive(data);
       } else {
-        appendMessage(data);
+        appendLive(data);
         // User is actively viewing this chat — update the server-side read
         // horizon so the badge stays dismissed after a page reload.
         markRead(state.chatId, data.rowid);
@@ -1467,7 +1481,13 @@ async function loadOpenChat() {
     return;
   }
   el.innerHTML = '<div class="msgs-note">Loading…</div>';
-  const messages = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
+  const load = state.loading = {};      // paging and syncing wait while this is set
+  let messages;
+  try {
+    messages = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
+  } finally {
+    if (state.loading === load) state.loading = null;
+  }
   if (state.chatId !== chatId) return;   // moved to another chat meanwhile; that load owns the screen
   if (!messages) {
     // Signed out → the sign-in prompt is up and will reload this afterwards.
@@ -1572,36 +1592,108 @@ function adoptPending(msg) {
   return true;
 }
 
-// Catch the open conversation up with the server: add what's missing, refresh
-// delivery status, keep everything else as it is.
+// Bring the open conversation in line with the server, which is the record
+// of what the conversation is. Live events are only a fast path: anything
+// they missed, got out of order, or never carry (a tapback, an edit, an
+// unsend, a delivery receipt for an older message) is put right here.
 async function syncOpenChat() {
   const chatId = state.chatId;
   if (!chatId) return;
   const el = document.getElementById('messages');
-  if (!el.querySelector('.msg')) { await loadOpenChat(); return; }   // nothing on screen worth keeping
-  const messages = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
-  if (!messages || state.chatId !== chatId) return;
-  const onScreen = new Map();
-  el.querySelectorAll('.msg[data-rowid]').forEach(b => onScreen.set(b.dataset.rowid, b));
-  let maxRowid = 0;
-  onScreen.forEach((_, k) => { maxRowid = Math.max(maxRowid, Number(k)); });
-  let newestIncoming = 0;
+  if (!el.querySelector('.msg')) { if (!state.loading) await loadOpenChat(); return; }
+  if (syncOpenChat.busy) { syncOpenChat.again = true; return; }   // one at a time; run once more after
+  syncOpenChat.busy = true;
+  try {
+    const messages = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
+    if (!messages || state.chatId !== chatId) return;
+    if (!el.querySelector('.msg')) return;   // the view was replaced while we waited
+    const newestIncoming = reconcileMessages(el, messages);
+    if (newestIncoming === null) { await loadOpenChat(); return; }
+    showLastStatus();
+    updateFocusBanner();
+    markRead(chatId, newestIncoming);
+  } catch (e) {
+    reportProblem(`sync failed: ${e && (e.stack || e.message)}`);
+  } finally {
+    syncOpenChat.busy = false;
+    if (syncOpenChat.again) { syncOpenChat.again = false; scheduleSync(0); }
+  }
+}
+
+let syncTimer = null;
+function scheduleSync(delay) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncTimer = null; syncOpenChat(); }, delay);
+}
+// The safety net under the live feed: check the open conversation now and then.
+setInterval(() => { if (!document.hidden && state.chatId && !state.loading && !syncTimer) syncOpenChat(); }, 20000);
+
+// Make the bubbles on screen match `messages` (the server's newest page, in
+// order). Returns the newest incoming rowid it added (0 if none), or null if
+// the screen can't be patched and the conversation must be loaded afresh.
+function reconcileMessages(el, messages) {
+  if (!messages.length) return 0;
+  // Our own bubbles still waiting to hear which row they became.
   for (const msg of messages) {
-    const have = onScreen.get(String(msg.rowid));
-    if (have) {
-      if (have._sig !== undefined && have._sig !== msgSig(msg)) replaceBubble(have, msg);
-      else if (msg.is_from_me) setBubbleStatus(have, msg.status);
-      continue;
-    }
-    if (msg.is_from_me && adoptPending(msg)) continue;
-    if (msg.rowid > maxRowid) {
+    if (msg.is_from_me && !el.querySelector(`.msg[data-rowid="${msg.rowid}"]`)) adoptPending(msg);
+  }
+  const first = messages[0].rowid;
+  const server = messages.map(m => m.rowid);
+  const dom = [...el.querySelectorAll('.msg[data-rowid]')].map(b => Number(b.dataset.rowid));
+  const ordered = dom.every((r, i) => i === 0 || dom[i - 1] < r);
+  const win = dom.filter(r => r >= first);          // the part of the screen the server's page covers
+  if (dom.length && (!ordered || !win.length)) return null;
+  let newestIncoming = 0;
+  if (win.length <= server.length && win.every((r, i) => r === server[i])) {
+    // Same conversation so far: just add what's new at the end.
+    for (const msg of messages.slice(win.length)) {
       appendMessage(msg);
       if (!msg.is_from_me) newestIncoming = Math.max(newestIncoming, msg.rowid);
     }
+  } else {
+    // A message is missing from the middle, or one on screen is gone
+    // (unsent, deleted): redraw the server's page in place.
+    const had = new Set(win);
+    for (const msg of messages) if (!msg.is_from_me && !had.has(msg.rowid)) newestIncoming = Math.max(newestIncoming, msg.rowid);
+    rebuildWindow(el, messages, first);
   }
-  showLastStatus();
-  updateFocusBanner();
-  markRead(chatId, newestIncoming);
+  const byId = new Map([...el.querySelectorAll('.msg[data-rowid]')].map(b => [b.dataset.rowid, b]));
+  for (const msg of messages) {
+    const have = byId.get(String(msg.rowid));
+    if (!have) continue;
+    if (have._sig !== undefined && have._sig !== msgSig(msg)) replaceBubble(have, msg);   // tapback, edit
+    else if (msg.is_from_me) setBubbleStatus(have, msg.status);                           // each message's own status
+  }
+  return newestIncoming;
+}
+
+function rebuildWindow(el, messages, first) {
+  const fromBottom = el.scrollHeight - el.scrollTop;
+  const atBottom = fromBottom - el.clientHeight < 160;
+  // Whoever is reading further up keeps their place: note the first bubble in
+  // view and put it back at the same height afterwards.
+  const top = el.getBoundingClientRect().top;
+  const anchor = atBottom ? null : [...el.querySelectorAll('.msg[data-rowid]')].find(b => b.getBoundingClientRect().bottom > top);
+  const anchorId = anchor && anchor.dataset.rowid, anchorY = anchor && anchor.getBoundingClientRect().top;
+  // Sends not yet confirmed stay, at the end, exactly as they are.
+  const pending = [...el.querySelectorAll('.msg.from-me:not([data-rowid])')].map(b => b.closest('.msg-group-wrap') || b);
+  pending.forEach(p => p.remove());
+  const firstBubble = [...el.querySelectorAll('.msg[data-rowid]')].find(b => Number(b.dataset.rowid) >= first);
+  let node = firstBubble ? (firstBubble.closest('.msg-group-wrap') || firstBubble) : null;
+  const before = node && node.previousElementSibling;
+  if (before && before.classList.contains('date-separator')) node = before;
+  while (node) { const next = node.nextSibling; node.remove(); node = next; }
+  const frag = buildMessageNodes(messages).frag;
+  const seps = el.querySelectorAll('.date-separator');
+  const lastSep = seps.length ? seps[seps.length - 1] : null;
+  const head = frag.firstElementChild;
+  if (lastSep && head && head.classList.contains('date-separator') && head.dataset.date === lastSep.dataset.date) head.remove();
+  el.appendChild(frag);
+  pending.forEach(p => el.appendChild(p));
+  const again = anchorId && el.querySelector(`.msg[data-rowid="${anchorId}"]`);
+  if (atBottom) el.scrollTop = el.scrollHeight;
+  else if (again) el.scrollTop += again.getBoundingClientRect().top - anchorY;
+  else el.scrollTop = el.scrollHeight - fromBottom;
 }
 
 function updateSidebarPreview(data) {
@@ -2317,14 +2409,20 @@ document.addEventListener('click', (e) => {
 
 // --- Infinite scroll ---
 document.getElementById('messages').addEventListener('scroll', async function() {
-  if (this.scrollTop > 50 || !state.hasMore || state.loadingMore || !state.chatId) return;
+  if (this.scrollTop > 50 || !state.hasMore || state.loadingMore || state.loading || !state.chatId) return;
+  // Page back from the oldest message on screen, by its id. (Counting how many
+  // messages were loaded went wrong whenever one arrived, or a scroll event
+  // fired during the first load, and then older history never came.)
+  let oldest = 0;
+  this.querySelectorAll('.msg[data-rowid]').forEach(b => { const r = Number(b.dataset.rowid); if (!oldest || r < oldest) oldest = r; });
+  if (!oldest) return;
   state.loadingMore = true;
 
   // Save current scroll height to restore position after prepending
   const prevHeight = this.scrollHeight;
 
   const chatId = state.chatId;
-  const page = await api(`/api/chats/${encodeURIComponent(chatId)}/messages?offset=${state.msgOffset}&limit=100`);
+  const page = await api(`/api/chats/${encodeURIComponent(chatId)}/messages?before=${oldest}&limit=100`);
   if (!page || state.chatId !== chatId) {   // failed, or the chat changed while loading
     state.loadingMore = false;
     return;

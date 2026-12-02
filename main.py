@@ -66,9 +66,8 @@ def _uvicorn_log_config() -> dict:
     import copy
     cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
     cfg["formatters"]["default"]["fmt"] = "%(asctime)s %(levelprefix)s %(message)s"
-    cfg["formatters"]["access"]["fmt"] = '%(asctime)s %(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s'
-    for name in ("default", "access"):
-        cfg["formatters"][name]["datefmt"] = "%Y-%m-%d %H:%M:%S"
+    cfg["formatters"]["default"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
+    # The access log goes to stdout, which _Stamped already dates.
     return cfg
 
 

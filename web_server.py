@@ -461,6 +461,76 @@ class ConnectionManager:
                     self.active.remove(ws)
 
 
+class ChangeWatcher:
+    """Tells open pages which conversations changed, in any way.
+
+    The page keeps its open conversation in line with the server by fetching
+    it again; this is what tells it when to. It watches the newest rows of
+    chat.db for anything different from the last look (a new message or
+    tapback, an edit, an unsend, a delivery or read receipt, a send error, a
+    row that vanished) and broadcasts {"type": "chat_changed"} for each chat
+    touched. Events can be lost without harm: the page also checks on a timer.
+    """
+
+    WINDOW = 400          # how far back from the newest ROWID each look compares
+    _OPTIONAL = ("date_edited", "date_retracted")   # not in older chat.db schemas
+
+    def __init__(self, db_path: str, manager: "ConnectionManager", interval: float = 2.0):
+        self.db_path = db_path
+        self.manager = manager
+        self.interval = interval
+        self._seen: dict[int, tuple] | None = None      # rowid -> (chat_identifier, fingerprint)
+        self._columns: str | None = None
+
+    def _snapshot(self) -> dict[int, tuple]:
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            if self._columns is None:
+                have = {r[1] for r in conn.execute("PRAGMA table_info(message)")}
+                self._columns = "".join(f", m.{c}" for c in self._OPTIONAL if c in have)
+            rows = conn.execute(f"""
+                SELECT m.ROWID, c.chat_identifier, COALESCE(m.error, 0), m.is_sent, m.is_delivered,
+                       m.date_delivered, m.date_read, m.is_read, m.text IS NULL, m.cache_has_attachments
+                       {self._columns}
+                FROM message m
+                LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+                WHERE m.ROWID > (SELECT COALESCE(MAX(ROWID), 0) FROM message) - ?
+            """, (self.WINDOW,)).fetchall()
+        finally:
+            conn.close()
+        return {r[0]: (r[1], tuple(r[2:])) for r in rows}
+
+    def changed_chats(self) -> set[str]:
+        """Chats that differ from the previous call (none on the first)."""
+        now = self._snapshot()
+        before, self._seen = self._seen, now
+        if before is None or not now:
+            return set()
+        changed = set()
+        for rowid, (chat, fingerprint) in now.items():
+            old = before.get(rowid)
+            if old != (chat, fingerprint):
+                changed.add(chat)
+                if old:
+                    changed.add(old[0])
+        oldest = min(now)
+        for rowid, (chat, _) in before.items():
+            if rowid >= oldest and rowid not in now:     # deleted, not merely aged out of the window
+                changed.add(chat)
+        changed.discard(None)
+        return changed
+
+    async def poll_loop(self):
+        while True:
+            try:
+                for chat in await asyncio.to_thread(self.changed_chats):
+                    await self.manager.broadcast({"type": "chat_changed", "chat_identifier": chat})
+            except Exception as e:
+                print(f"Change watch error: {e}", flush=True)
+            await asyncio.sleep(self.interval)
+
+
 class StatusPoller:
     def __init__(self, db_path: str, manager: ConnectionManager, interval: int = 3):
         self.db_path = db_path
@@ -982,7 +1052,10 @@ def _get_known_chat_identifiers(db_path: str) -> set[str]:
     return {row["chat_identifier"] for row in rows}
 
 
-def get_chat_messages(db_path: str, chat_identifier: str, contacts: dict[str, str], limit: int = 100, offset: int = 0) -> list[dict]:
+def get_chat_messages(db_path: str, chat_identifier: str, contacts: dict[str, str], limit: int = 100, offset: int = 0,
+                      before_rowid: int = 0) -> list[dict]:
+    """The chat's newest `limit` messages, oldest first; with `before_rowid`,
+    the newest `limit` older than that message (how the page pages back)."""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     chat_ids = _chat_rowids(conn, chat_identifier)
@@ -1009,9 +1082,10 @@ def get_chat_messages(db_path: str, chat_identifier: str, contacts: dict[str, st
         WHERE {_chat_id_filter(chat_ids)}
           AND m.item_type = 0
           AND m.associated_message_type = 0
+          AND (? = 0 OR cmj.message_id < ?)
         ORDER BY cmj.message_id DESC
         LIMIT ? OFFSET ?
-    """, (*chat_ids, limit, offset)).fetchall()
+    """, (*chat_ids, before_rowid, before_rowid, limit, offset)).fetchall()
 
     from imessage_reader import IMessageReader
 
@@ -1270,6 +1344,8 @@ def create_app(core: AppCore) -> FastAPI:
     core.add_handler(web_handler)
 
     status_poller = StatusPoller(core.config.imessage.db_path, manager)
+    change_watcher = ChangeWatcher(core.config.imessage.db_path, manager,
+                                   interval=core.config.imessage.poll_interval_seconds)
     known_chats = _get_known_chat_identifiers(core.config.imessage.db_path)
     password = core.config.web.password
     global _SESSION_TTL, _SESSION_IDLE
@@ -1351,6 +1427,7 @@ def create_app(core: AppCore) -> FastAPI:
     async def startup():
         asyncio.create_task(core.poll_loop())
         asyncio.create_task(status_poller.poll_loop())
+        asyncio.create_task(change_watcher.poll_loop())
         asyncio.create_task(_attachment_prune_loop())
         if not password:
             print("WARNING: No password set — web UI is unauthenticated!")
@@ -1700,7 +1777,8 @@ def create_app(core: AppCore) -> FastAPI:
         return {"ok": True, "chat_identifier": chat_id, "chat_style": style, "display_name": name, "created": created}
 
     @app.get("/api/chats/{chat_identifier:path}/messages")
-    async def api_messages(chat_identifier: str, offset: int = 0, limit: int = 100, session: str | None = Cookie(default=None, alias="session")):
+    async def api_messages(chat_identifier: str, offset: int = 0, limit: int = 100, before: int = 0,
+                           session: str | None = Cookie(default=None, alias="session")):
         if password and not _valid_session(session):
             raise HTTPException(status_code=401)
         limit = min(limit, 200)
@@ -1708,7 +1786,7 @@ def create_app(core: AppCore) -> FastAPI:
         # it stalls every WebSocket (pings included) while a thread loads.
         return await asyncio.to_thread(
             get_chat_messages, core.config.imessage.db_path, chat_identifier, contact_store.contacts,
-            limit=limit, offset=offset,
+            limit=limit, offset=offset, before_rowid=max(before, 0),
         )
 
     @app.post("/api/chats/{chat_identifier:path}/read")
