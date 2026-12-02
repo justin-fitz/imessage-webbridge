@@ -30,7 +30,9 @@ class AppCore:
     async def poll_loop(self):
         while True:
             try:
-                messages = self.reader.poll()
+                # In a worker thread: a slow or locked chat.db must not stall
+                # the server (every page's connection shares this event loop).
+                messages = await asyncio.to_thread(self.reader.poll)
                 for msg in messages:
                     if self._should_skip(msg):
                         continue

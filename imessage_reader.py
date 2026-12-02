@@ -44,28 +44,39 @@ class IMessageReader:
         self._first_seen_unfinished: dict[int, float] = {}
         self.db_path = db_path
         self.channel_map = channel_map
-        self.conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        self.conn.row_factory = sqlite3.Row
         self._init_last_rowid()
+
+    def _connect(self) -> sqlite3.Connection:
+        # A connection per poll: always a fresh view of what Messages has
+        # written (a long-lived one can sit on a stale WAL snapshot), and no
+        # tie to the thread that created the reader, so polling can run off
+        # the server's event loop.
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        return conn
 
     def _init_last_rowid(self):
         stored = self.channel_map.get_state("last_seen_rowid")
         if stored:
             self.last_seen_rowid = int(stored)
         else:
-            row = self.conn.execute("SELECT MAX(ROWID) as max_id FROM message").fetchone()
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT MAX(ROWID) as max_id FROM message").fetchone()
+            finally:
+                conn.close()
             self.last_seen_rowid = row["max_id"] or 0
             self.channel_map.set_state("last_seen_rowid", str(self.last_seen_rowid))
 
     def poll(self) -> list[ChatMessage]:
-        # Reset the read snapshot so WAL-mode writes from Messages.app are visible.
-        # A persistent read-only connection can get stuck on a stale snapshot;
-        # rolling back any implicit transaction forces SQLite to start fresh.
+        conn = self._connect()
         try:
-            self.conn.rollback()
-        except Exception:
-            pass
-        rows = self.conn.execute(MESSAGES_QUERY, (self.last_seen_rowid,)).fetchall()
+            return self._poll(conn)
+        finally:
+            conn.close()
+
+    def _poll(self, conn: sqlite3.Connection) -> list[ChatMessage]:
+        rows = conn.execute(MESSAGES_QUERY, (self.last_seen_rowid,)).fetchall()
         messages = []
         advanced = False
         now = time.time()
@@ -87,7 +98,7 @@ class IMessageReader:
                 self._first_seen_unfinished.pop(row["ROWID"], None)
             attachments = []
             if row["cache_has_attachments"]:
-                attachments = self._get_attachments(row["ROWID"])
+                attachments = self._get_attachments(conn, row["ROWID"])
 
             text = row["text"]
             if text is None and row["attributedBody"]:
@@ -113,8 +124,8 @@ class IMessageReader:
 
         return messages
 
-    def _get_attachments(self, message_rowid: int) -> list[ChatAttachment]:
-        rows = self.conn.execute(ATTACHMENTS_QUERY, (message_rowid,)).fetchall()
+    def _get_attachments(self, conn: sqlite3.Connection, message_rowid: int) -> list[ChatAttachment]:
+        rows = conn.execute(ATTACHMENTS_QUERY, (message_rowid,)).fetchall()
         attachments = []
         for row in rows:
             filename = row["filename"]

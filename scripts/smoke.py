@@ -1,0 +1,235 @@
+"""End-to-end check of the bridge in a real browser, against the staging copy.
+
+    venv-brew/bin/python scripts/smoke.py [--headed] [--only NAME]
+
+Starts scripts/staging.py's app on a spare port with fresh demo data, drives
+the page in Chrome, and exits non-zero if any check fails. Run it before
+every deploy (scripts/deploy.sh does). Nothing here touches the live bridge,
+the real chat.db, or Messages.
+"""
+import argparse
+import os
+import socket
+import sys
+import threading
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import staging  # noqa: E402
+
+A, B, C, GROUP = "+15550000001", "+15550000002", "+15550000003", "chat1000000000000001"
+CHECKS = []
+
+
+def check(fn):
+    CHECKS.append(fn)
+    return fn
+
+
+def known_issue(why: str):
+    """A check for something not fixed yet: reported, but doesn't fail the run.
+    If it starts passing, the run says so (then make it a plain @check)."""
+    def mark(fn):
+        fn.known_issue = why
+        CHECKS.append(fn)
+        return fn
+    return mark
+
+
+class Ctx:
+    def __init__(self, page, demo, core, base):
+        self.page, self.demo, self.core, self.base = page, demo, core, base
+        self.problems: list[str] = []          # page errors seen so far
+
+    def open(self, chat: str):
+        self.page.click(f'.chat-item[data-chat-id="{chat}"]')
+        self.page.wait_for_function("id => state.chatId === id && document.querySelectorAll('#messages .msg').length > 0",
+                                    arg=chat, timeout=8000)
+
+    def wait_row(self, rowid: int, timeout: int = 8000):
+        self.page.wait_for_selector(f'#messages .msg[data-rowid="{rowid}"]', timeout=timeout)
+
+    def rowids(self) -> list[int]:
+        return self.page.eval_on_selector_all("#messages .msg[data-rowid]", "els => els.map(e => Number(e.dataset.rowid))")
+
+    def send(self, text: str):
+        self.page.fill("#msg-input", text)
+        self.page.click("#send-btn")
+
+    def bubble(self, text: str):
+        return self.page.locator("#messages .msg.from-me", has_text=text).last
+
+
+@check
+def signs_in_and_lists_chats(t: Ctx):
+    assert t.page.locator(".chat-item").count() == 4
+
+
+@check
+def opens_a_conversation(t: Ctx):
+    t.open(A)
+    ids = t.rowids()
+    assert len(ids) == 100 and ids == sorted(ids), "latest 100 messages, in order"
+
+
+@check
+def incoming_message_appears_live(t: Ctx):
+    t.open(A)
+    rid = t.demo.add_message(A, "live hello")
+    t.wait_row(rid)
+    assert t.rowids()[-1] == rid
+
+
+@check
+def message_in_another_chat_marks_it_unread(t: Ctx):
+    t.open(A)
+    t.demo.add_message(B, "for the other thread")
+    t.page.wait_for_function(
+        "id => { const b = document.querySelector(`.chat-item[data-chat-id=\"${id}\"] .unread-badge`); "
+        "return b && b.textContent.trim() !== '' && b.offsetParent !== null; }", arg=B, timeout=8000)
+
+
+@check
+def tapback_shows_after_reopening(t: Ctx):
+    t.open(A)
+    rid = t.demo.add_message(A, "react to me")
+    t.wait_row(rid)
+    t.demo.add_message(A, None, reaction_to=rid)
+    t.open(C)
+    t.open(A)
+    t.page.wait_for_selector(f'#messages .msg[data-rowid="{rid}"] .reaction', timeout=8000)
+
+
+@check
+def sending_shows_a_confirmed_bubble(t: Ctx):
+    t.open(C)
+    before = t.demo.count("is_from_me = 1")
+    t.send("smoke send one")
+    b = t.bubble("smoke send one")
+    b.wait_for(timeout=5000)
+    t.page.wait_for_function(
+        "() => [...document.querySelectorAll('#messages .msg.from-me')].some(b => b.textContent.includes('smoke send one') && b.dataset.rowid)",
+        timeout=15000)
+    assert "send-failed" not in (b.get_attribute("class") or "")
+    assert t.demo.count("is_from_me = 1") == before + 1, "exactly one row written"
+
+
+@check
+def refused_send_is_marked_failed_with_the_reason(t: Ctx):
+    t.open(C)
+    before = t.demo.count("is_from_me = 1")
+    t.send("smoke [fail] two")
+    b = t.bubble("smoke [fail] two")
+    t.page.wait_for_function(
+        "() => [...document.querySelectorAll('#messages .msg.send-failed')].some(b => b.textContent.includes('smoke [fail] two'))",
+        timeout=15000)
+    assert "demo refusal" in b.inner_text()
+    assert t.demo.count("is_from_me = 1") == before
+
+
+@known_issue("phase 2: status is pushed per chat, not per message")
+def message_messages_marks_not_delivered_turns_failed(t: Ctx):
+    t.open(C)
+    t.send("smoke [error] three")
+    t.page.wait_for_function(
+        "() => [...document.querySelectorAll('#messages .msg.send-failed')].some(b => b.textContent.includes('smoke [error] three'))",
+        timeout=20000)
+
+
+@check
+def switching_quickly_never_sticks_on_loading(t: Ctx):
+    chats = [A, B, C, GROUP]
+    for i in range(24):
+        t.page.click(f'.chat-item[data-chat-id="{chats[i % 4]}"]')
+        t.page.wait_for_timeout(60 if i % 3 else 250)
+    t.page.wait_for_function(
+        "() => document.querySelectorAll('#messages .msg').length > 0 && !document.querySelector('#messages .msgs-note')",
+        timeout=10000)
+    for c in chats:
+        t.open(c)
+
+
+@check
+def group_conversation_opens(t: Ctx):
+    t.open(GROUP)
+    assert len(t.rowids()) == 100
+
+
+@known_issue("phase 2: a scroll event during the first load corrupts the paging offset")
+def older_messages_load_on_scrolling_up(t: Ctx):
+    t.open(B)
+    t.page.eval_on_selector("#messages", "el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
+    t.page.wait_for_function("() => document.querySelectorAll('#messages .msg[data-rowid]').length > 100", timeout=8000)
+    ids = t.rowids()
+    assert ids == sorted(ids) and len(set(ids)) == len(ids), "older page is prepended in order, no duplicates"
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--headed", action="store_true")
+    ap.add_argument("--only", default="")
+    args = ap.parse_args()
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    port = _free_port()
+    app, core, demo, password = staging.build_app(port)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    deadline = time.time() + 15
+    while not server.started and time.time() < deadline:
+        time.sleep(0.1)
+    base = f"http://127.0.0.1:{port}"
+    failed = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome", headless=not args.headed)
+        page = browser.new_page()
+        t = Ctx(page, demo, core, base)
+        page.on("pageerror", lambda e: t.problems.append(f"page error: {e}"))
+        page.goto(base + "/")
+        page.evaluate("pw => { const i = document.getElementById('pw-input'); i.value = pw; i.closest('form').submit(); }", password)
+        page.wait_for_selector(".chat-item", timeout=15000)
+        page.wait_for_selector("#status-dot.connected", state="attached", timeout=10000)
+        for fn in CHECKS:
+            if args.only and args.only not in fn.__name__:
+                continue
+            start, seen = time.time(), len(t.problems)
+            known = getattr(fn, "known_issue", "")
+            try:
+                fn(t)
+                new = t.problems[seen:]
+                if new:
+                    raise AssertionError("; ".join(new))
+                print(f"  ok    {fn.__name__}  ({time.time() - start:.1f}s)"
+                      + ("   <-- known issue now PASSES: make it a plain @check" if known else ""), flush=True)
+            except Exception as e:
+                if known:
+                    del t.problems[seen:]
+                    print(f"  known {fn.__name__}: {known}", flush=True)
+                    continue
+                failed.append(fn.__name__)
+                msg = str(e).strip().splitlines()[0] if str(e).strip() else traceback.format_exc().splitlines()[-1]
+                print(f"  FAIL  {fn.__name__}: {msg[:300]}", flush=True)
+                try:
+                    os.makedirs(staging.STAGING, exist_ok=True)
+                    page.screenshot(path=os.path.join(staging.STAGING, f"fail-{fn.__name__}.png"))
+                except Exception:
+                    pass
+        browser.close()
+    server.should_exit = True
+    ran = len([f for f in CHECKS if not args.only or args.only in f.__name__])
+    print(f"smoke: {ran - len(failed)}/{ran} passed" + (f"; FAILED: {', '.join(failed)}" if failed else ""), flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

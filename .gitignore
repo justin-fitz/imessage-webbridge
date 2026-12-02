@@ -11,3 +11,4 @@ venv-runtime/
 venv-uv/
 .coverage
 htmlcov/
+staging/
