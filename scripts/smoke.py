@@ -239,6 +239,72 @@ def catching_up_keeps_your_place_when_scrolled_up(t: Ctx):
     assert abs(y - seen["y"]) <= 4, f"the message being read moved by {y - seen['y']}px"
 
 
+def _sent_bubble(t: Ctx, text: str, timeout: int = 20000) -> dict:
+    """Wait for my bubble with `text` to be confirmed or failed; its state."""
+    t.page.wait_for_function(
+        "txt => [...document.querySelectorAll('#messages .msg.from-me')].some(b => b.textContent.includes(txt) && "
+        "(b.dataset.rowid || b.classList.contains('send-failed')))", arg=text, timeout=timeout)
+    return t.page.evaluate(
+        "txt => { const b = [...document.querySelectorAll('#messages .msg.from-me')].filter(b => b.textContent.includes(txt)); "
+        "return {count: b.length, rowids: b.map(x => Number(x.dataset.rowid || 0)), failed: b.some(x => x.classList.contains('send-failed')), "
+        "text: b.map(x => x.innerText).join(' | ')}; }", text)
+
+
+@check
+def send_messages_was_slow_to_answer_ends_as_sent(t: Ctx):
+    t.open(C)
+    before = t.demo.count("is_from_me = 1")
+    t.send("smoke [slow] four")
+    b = _sent_bubble(t, "smoke [slow] four")
+    assert not b["failed"] and b["rowids"][0], f"should be confirmed, not failed: {b}"
+    assert t.demo.count("is_from_me = 1") == before + 1
+
+
+@check
+def send_that_never_happened_is_failed_with_advice(t: Ctx):
+    t.open(C)
+    before = t.demo.count("is_from_me = 1")
+    t.send("smoke [lost] five")
+    b = _sent_bubble(t, "smoke [lost] five", timeout=30000)
+    assert b["failed"] and "didn't answer" in b["text"], b
+    assert t.demo.count("is_from_me = 1") == before
+
+
+@check
+def another_message_of_mine_is_not_mistaken_for_the_send(t: Ctx):
+    t.open(C)
+    t.send("smoke [rival] six")
+    b = _sent_bubble(t, "smoke [rival] six")
+    assert not b["failed"]
+    mine = t.demo.count("ROWID = ? AND text = ?", (b["rowids"][0], "smoke [rival] six"))
+    assert mine == 1, "the bubble was matched to the phone's message instead of its own"
+    t.page.wait_for_function("() => [...document.querySelectorAll('#messages .msg.from-me[data-rowid]')]"
+                             ".some(b => b.textContent.includes('typed on my phone just then'))", timeout=8000)
+
+
+@check
+def two_identical_sends_each_get_their_own_row(t: Ctx):
+    t.open(C)
+    t.send("same thing twice")
+    t.send("same thing twice")
+    t.page.wait_for_function("() => [...document.querySelectorAll('#messages .msg.from-me[data-rowid]')]"
+                             ".filter(b => b.textContent.includes('same thing twice')).length === 2", timeout=20000)
+    b = _sent_bubble(t, "same thing twice")
+    assert len(set(b["rowids"])) == 2 and not b["failed"], b
+
+
+@check
+def banner_when_messages_stops_answering(t: Ctx):
+    t.open(A)
+    t.core.sender.messages_down = "demo outage"
+    try:
+        t.page.wait_for_selector("#health-banner.show", timeout=15000)
+        assert "isn't answering" in t.page.inner_text("#health-banner")
+    finally:
+        t.core.sender.messages_down = ""
+    t.page.wait_for_selector("#health-banner.show", state="detached", timeout=15000)
+
+
 def _free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

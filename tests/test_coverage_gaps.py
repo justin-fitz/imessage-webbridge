@@ -353,6 +353,73 @@ class TestStatusPoller:
 
 # --- Connection limit tests ---
 
+class TestFindSentRow:
+    """Which chat.db row a send from the page became."""
+
+    def _core(self, tmp_path):
+        import sqlite3
+        from app_core import AppCore
+        db = str(tmp_path / "chat.db")
+        c = sqlite3.connect(db)
+        c.executescript("""
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, is_from_me INTEGER,
+                error INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 1, is_delivered INTEGER DEFAULT 0,
+                date_delivered INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0,
+                associated_message_type INTEGER DEFAULT 0, cache_has_attachments INTEGER DEFAULT 0);
+            INSERT INTO chat VALUES (1, '+15551234567');
+            INSERT INTO message (ROWID, text, is_from_me) VALUES
+                (10, 'older', 1), (11, 'from my phone', 1), (12, 'theirs', 0), (13, 'hello  ', 1), (14, 'hello', 1);
+            INSERT INTO message (ROWID, text, is_from_me, cache_has_attachments) VALUES (15, NULL, 1, 1);
+            INSERT INTO chat_message_join VALUES (1, 10), (1, 11), (1, 12), (1, 13), (1, 14), (1, 15);
+        """)
+        c.commit(); c.close()
+        core = AppCore.__new__(AppCore)
+        core.config = MagicMock(); core.config.imessage.db_path = db
+        core.reader = MagicMock()
+        return core
+
+    def test_matches_by_text_not_by_newest(self, tmp_path):
+        core = self._core(tmp_path)
+        assert core.find_sent_row("+15551234567", 10)[0] == 15                       # the old rule: newest
+        assert core.find_sent_row("+15551234567", 10, text="hello")[0] == 13         # oldest row with that text
+        assert core.find_sent_row("+15551234567", 10, text="hello", claimed={13})[0] == 14
+        assert core.find_sent_row("+15551234567", 10, text="hello", claimed={13, 14}, strict=True) is None
+
+    def test_no_exact_match(self, tmp_path):
+        core = self._core(tmp_path)
+        assert core.find_sent_row("+15551234567", 10, text="not there", strict=True) is None
+        assert core.find_sent_row("+15551234567", 10, text="not there")[0] == 11     # loose: oldest unclaimed of mine
+        assert core.find_sent_row("+15551234567", 10, text="theirs", strict=True) is None   # never an incoming row
+
+    def test_attachment_and_specific_row(self, tmp_path):
+        core = self._core(tmp_path)
+        assert core.find_sent_row("+15551234567", 10, attachment=True)[0] == 15
+        assert core.find_sent_row("+15551234567", 10, rowid=14) == (14, 0, True)
+        assert core.find_sent_row("+15551234567", 10, rowid=99) is None
+
+
+class TestHealthMonitor:
+    def test_problem_needs_two_misses_and_clears(self):
+        from web_server import HealthMonitor
+        core = MagicMock(); core.last_poll_ok = time.time(); core.last_poll_error = ""
+        core.sender.check_messages.return_value = (False, "no answer")
+        h = HealthMonitor(core, manager=None)
+        assert h.check() == []                       # one miss could be a blip
+        problems = h.check()
+        assert len(problems) == 1 and "isn't answering" in problems[0] and "no answer" in problems[0]
+        core.sender.check_messages.return_value = (True, "")
+        assert h.check() == []
+
+    def test_unreadable_database_is_a_problem(self):
+        from web_server import HealthMonitor
+        core = MagicMock(); core.last_poll_ok = time.time() - 120; core.last_poll_error = "database is locked"
+        core.sender.check_messages.return_value = (True, "")
+        problems = HealthMonitor(core, manager=None).check()
+        assert len(problems) == 1 and "database is locked" in problems[0]
+
+
 class TestConnectionLimits:
     @pytest.mark.asyncio
     async def test_max_connections_rejected(self):
@@ -1420,7 +1487,7 @@ class TestWebSocketEndpoint:
         core.sender.last_error = 'Can’t get chat id "RCS;+;chat123". (-1728)'
         core.sender.create_group_and_send.return_value = (True, "chatNEW", "")
         real_find = core.find_sent_row
-        core.find_sent_row = lambda cid, before: (10, 0, True) if cid == "chatNEW" else real_find(cid, before)
+        core.find_sent_row = lambda cid, before, **kw: (10, 0, True) if cid == "chatNEW" else real_find(cid, before, **kw)
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "send", "chat_identifier": "chat123", "chat_style": 43,
                                      "text": "hi both", "client_id": "c9"}))
@@ -1444,7 +1511,7 @@ class TestWebSocketEndpoint:
         core.sender.send_text.return_value = True
         core.sender.sent_to = "chatOTHER"
         checked = []
-        def find(cid, before):
+        def find(cid, before, **kw):
             checked.append(cid)
             return (11, 0, True) if cid == "chatOTHER" else None
         core.find_sent_row = find
@@ -1471,7 +1538,7 @@ class TestWebSocketEndpoint:
         core.sender.send_text.return_value = False
         core.sender.last_error = 'Can’t get chat id "RCS;+;chat123". (-1728)'
         core.sender.create_group_and_send.return_value = (True, "chatNEW", "")
-        core.find_sent_row = lambda cid, before: (10, 22, False) if cid == "chatNEW" else None
+        core.find_sent_row = lambda cid, before, **kw: (10, 22, False) if cid == "chatNEW" else None
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "send", "chat_identifier": "chat123", "chat_style": 43,
                                      "text": "hi both", "client_id": "c10"}))

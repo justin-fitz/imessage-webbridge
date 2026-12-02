@@ -167,6 +167,17 @@
     flex-shrink: 0;
   }
   #conn-banner.show { display: block; }
+  /* Trouble on the Mac itself (Messages not answering, database unreadable). */
+  #health-banner {
+    display: none;
+    padding: 6px 12px;
+    font-size: 12px;
+    text-align: center;
+    color: #ffb4a8;
+    background: #3a1410;
+    flex-shrink: 0;
+  }
+  #health-banner.show { display: block; }
   #compose-note {
     display: none;
     padding: 6px 16px 0;
@@ -876,6 +887,7 @@
 <div id="main">
   <div id="chat-header-bar"><button id="back-btn" title="Back to conversations" aria-label="Back to conversations">&#8249;</button><div id="chat-header">Select a conversation</div></div>
   <div id="conn-banner" role="status"></div>
+  <div id="health-banner" role="status"></div>
   <div id="new-msg-header" style="display:none;position:relative">
     <label>To:</label>
     <div id="new-msg-to-area">
@@ -1105,6 +1117,7 @@ function connectWS() {
     // Catch up on whatever happened while there was no socket. (Also on a
     // first connect that took a while: the page's own data is stale by then.)
     if (conn.everOpen || Date.now() - PAGE_LOADED_AT > 5000) resync();
+    checkHealth();
     conn.everOpen = true;
     // Every reconnect could mean the server restarted with a new build.
     checkForUpdate();
@@ -1146,7 +1159,18 @@ function appendLive(data) {
   else appendMessage(data);
 }
 
+function showHealth(problems) {
+  const banner = document.getElementById('health-banner');
+  banner.textContent = (problems || []).join(' ');
+  banner.classList.toggle('show', !!(problems && problems.length));
+}
+async function checkHealth() {
+  const h = await api('/api/health');
+  if (h) showHealth(h.problems);
+}
+
 function handleServerEvent(data) {
+  if (data.type === 'health') { showHealth(data.problems); return; }
   if (data.type === 'chat_changed') {
     // Something about this conversation is different on the server.
     if (data.chat_identifier === state.chatId) scheduleSync(250);

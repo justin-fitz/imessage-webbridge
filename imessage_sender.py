@@ -274,6 +274,12 @@ end tell
             if tmp_path and tmp_path != file_path:
                 _deferred_unlink(tmp_path)
 
+    def check_messages(self) -> tuple[bool, str]:
+        """Whether Messages answers AppleScript right now: (ok, why not).
+        Read-only and cheap; also starts Messages if it isn't running."""
+        rc, _out, err = self._osascript_out('tell application "Messages" to count services', timeout=8)
+        return rc == 0, "" if rc == 0 else err[:200]
+
     def _send_to_buddy(self, identifier: str, text: str | None = None, file_path: str | None = None,
                        service: str | None = None) -> bool:
         # Send to `participant "id" of <service>` rather than the legacy

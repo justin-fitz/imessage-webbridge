@@ -531,6 +531,50 @@ class ChangeWatcher:
             await asyncio.sleep(self.interval)
 
 
+class HealthMonitor:
+    """Watches the two things the bridge can't work without, and tells open
+    pages when one is down: Messages answering AppleScript, and chat.db being
+    readable. A problem is only announced after two checks in a row fail."""
+
+    def __init__(self, core, manager: "ConnectionManager", interval: float = 60.0):
+        self.core = core
+        self.manager = manager
+        self.interval = interval
+        self.problems: list[str] = []
+        self._misses = 0
+        self._messages_detail = ""
+
+    def check(self) -> list[str]:
+        problems = []
+        try:
+            ok, detail = self.core.sender.check_messages()
+        except Exception as e:
+            ok, detail = False, str(e)
+        self._misses = 0 if ok else self._misses + 1
+        if self._misses >= 2:
+            problems.append("Messages on the Mac isn't answering, so sending won't work right now"
+                            + (f" ({detail})." if detail else "."))
+        stale = time.time() - getattr(self.core, "last_poll_ok", time.time())
+        if stale > 30:
+            why = getattr(self.core, "last_poll_error", "")
+            problems.append("The bridge can't read the Messages database, so new messages aren't arriving here"
+                            + (f" ({why})." if why else "."))
+        return problems
+
+    async def poll_loop(self):
+        while True:
+            try:
+                problems = await asyncio.to_thread(self.check)
+                if problems != self.problems:
+                    self.problems = problems
+                    print("[IMSG-HEALTH] " + (" | ".join(problems) if problems else "all clear"), flush=True)
+                    await self.manager.broadcast({"type": "health", "problems": problems})
+            except Exception as e:
+                print(f"Health check error: {e}", flush=True)
+            # Look again soon after a first miss, to confirm or clear it.
+            await asyncio.sleep(min(15, self.interval) if self._misses == 1 else self.interval)
+
+
 class StatusPoller:
     def __init__(self, db_path: str, manager: ConnectionManager, interval: int = 3):
         self.db_path = db_path
@@ -1344,6 +1388,10 @@ def create_app(core: AppCore) -> FastAPI:
     core.add_handler(web_handler)
 
     status_poller = StatusPoller(core.config.imessage.db_path, manager)
+    health = HealthMonitor(core, manager)
+    app.state.health = health
+    # How long chat.db is watched for a send Messages never answered.
+    app.state.unanswered_send_wait = 60.0
     change_watcher = ChangeWatcher(core.config.imessage.db_path, manager,
                                    interval=core.config.imessage.poll_interval_seconds)
     known_chats = _get_known_chat_identifiers(core.config.imessage.db_path)
@@ -1428,6 +1476,7 @@ def create_app(core: AppCore) -> FastAPI:
         asyncio.create_task(core.poll_loop())
         asyncio.create_task(status_poller.poll_loop())
         asyncio.create_task(change_watcher.poll_loop())
+        asyncio.create_task(health.poll_loop())
         asyncio.create_task(_attachment_prune_loop())
         if not password:
             print("WARNING: No password set — web UI is unauthenticated!")
@@ -1693,6 +1742,76 @@ def create_app(core: AppCore) -> FastAPI:
             return []
         return search_contacts(q, contact_store.contacts)
 
+    # Rows of chat.db already attributed to a send from a page, so two sends
+    # of the same text each get their own row. rowid -> when claimed.
+    _claimed_rows: dict[int, float] = {}
+
+    _NOT_RECORDED = ("Messages accepted the send but never recorded it. Check that Messages on the "
+                     "Mac is signed in and, for SMS, that Text Message Forwarding to this Mac is on.")
+    _NO_ANSWER = ("Messages on the Mac didn't answer, and the message hasn't appeared in it since. It was "
+                  "most likely not sent; look at the conversation before sending it again.")
+
+    async def _verdict(chat_id: str, before: int, timeout: float = 60.0, text: str | None = None,
+                       attachment: bool = False, must_match: bool = False) -> tuple[bool | None, str, int]:
+        """Wait for Messages' final word on our send in `chat_id`, not just a
+        row's existence: it writes the row as pending and only sets `error`
+        when the send fails, which for SMS can take ~20s.
+
+        The row is ours if its text is exactly `text` (or, for `attachment`,
+        it carries one) and no other send has claimed it. If no such row turns
+        up within a few seconds, any unclaimed row of ours will do, unless
+        `must_match`: after an AppleScript timeout nothing says the send
+        happened at all, so only an exact match counts.
+        Returns (ok, error, rowid); ok is None if the check itself failed."""
+        now = time.time()
+        for r in [r for r, t in _claimed_rows.items() if now - t > 900]:
+            del _claimed_rows[r]
+        match = {"text": text or None, "attachment": attachment and not text}
+        matching = bool(match["text"] or match["attachment"])
+        started = time.time()
+        deadline = started + timeout
+        mine: int | None = None
+        found = None
+        while time.time() < deadline:
+            await asyncio.sleep(1.0)
+            try:
+                if mine is not None:
+                    found = await asyncio.to_thread(core.find_sent_row, chat_id, before, rowid=mine)
+                elif not matching:
+                    found = await asyncio.to_thread(core.find_sent_row, chat_id, before)
+                else:
+                    claimed = frozenset(_claimed_rows)
+                    found = await asyncio.to_thread(core.find_sent_row, chat_id, before, claimed=claimed,
+                                                    strict=True, **match)
+                    if not found and not must_match and time.time() - started > 8:
+                        found = await asyncio.to_thread(core.find_sent_row, chat_id, before, claimed=claimed,
+                                                        strict=False, **match)
+                        if found:
+                            print(f"[IMSG-SEND] no row in {chat_id!r} matched the sent text exactly; "
+                                  f"taking message {found[0]} as the send", flush=True)
+                    if found:
+                        mine = found[0]
+                        _claimed_rows[mine] = time.time()
+            except Exception as e:
+                print(f"[IMSG-SEND] confirm query failed: {e}", flush=True)
+                return None, "", 0
+            if not found:
+                continue
+            rowid, code, settled = found
+            if code:
+                return False, f"Messages reported error {code} (message {rowid})", rowid
+            if settled:
+                return True, "", rowid
+        if found:
+            # Still pending; don't call it failed. The status poller will
+            # flip the bubble to Not Delivered if Messages errors later.
+            print(f"[IMSG-SEND] message {found[0]} to {chat_id!r} still pending after {timeout:.0f}s", flush=True)
+            return True, "", found[0]
+        return False, (_NO_ANSWER if must_match else _NOT_RECORDED), 0
+
+    def _timed_out(error: str) -> bool:
+        return "did not respond within" in (error or "")
+
     @app.get("/api/contacts/resolve-chat")
     async def resolve_chat(identifier: list[str] = Query(default=[]),
                            session: str | None = Cookie(default=None, alias="session")):
@@ -1765,7 +1884,12 @@ def create_app(core: AppCore) -> FastAPI:
                 style, created = 43, True
         else:
             chat_id, style = recipients[0], 45
+            before = await asyncio.to_thread(core.latest_message_rowid)
             ok, err = await asyncio.to_thread(core.send_to_imessage, chat_id, style, text=text)
+            if not ok and _timed_out(err):
+                # No answer isn't a refusal: see whether it went before saying it didn't.
+                v_ok, v_err, _rowid = await _verdict(chat_id, before, timeout=30.0, text=text, must_match=True)
+                ok, err = bool(v_ok), v_err or err
             if not ok:
                 raise HTTPException(status_code=502, detail=f"Messages could not send: {err}")
         # Refresh known chats so WebSocket sending works for this chat going forward
@@ -1806,6 +1930,12 @@ def create_app(core: AppCore) -> FastAPI:
         return {"ok": True}
 
     _client_log_times: list[float] = []
+
+    @app.get("/api/health")
+    async def api_health(session: str | None = Cookie(default=None, alias="session")):
+        if password and not _valid_session(session):
+            raise HTTPException(status_code=401)
+        return {"problems": health.problems}
 
     @app.post("/api/client-log")
     async def client_log(request: Request, session: str | None = Cookie(default=None, alias="session")):
@@ -2010,42 +2140,23 @@ def create_app(core: AppCore) -> FastAPI:
                 except Exception:
                     pass
 
-        async def _await_verdict(chat_id: str, before: int, timeout: float = 60.0) -> tuple[bool | None, str, int]:
-            """Wait for Messages' final word on our newest row in `chat_id`, not
-            just its existence: it writes the row as pending and only sets
-            `error` when the send fails, which for SMS can take ~20s.
-            Returns (ok, error, rowid); ok is None if the check itself failed."""
-            deadline = time.time() + timeout
-            found = None
-            while time.time() < deadline:
-                await _asyncio.sleep(1.0)
-                try:
-                    found = await _asyncio.to_thread(core.find_sent_row, chat_id, before)
-                except Exception as e:
-                    print(f"[IMSG-SEND] confirm query failed: {e}", flush=True)
-                    return None, "", 0
-                if not found:
-                    continue
-                rowid, code, settled = found
-                if code:
-                    return False, f"Messages reported error {code} (message {rowid})", rowid
-                if settled:
-                    return True, "", rowid
-            if found:
-                # Still pending; don't call it failed. The status poller will
-                # flip the bubble to Not Delivered if Messages errors later.
-                print(f"[IMSG-SEND] message {found[0]} to {chat_id!r} still pending after {timeout:.0f}s", flush=True)
-                return True, "", found[0]
-            return False, ("Messages accepted the send but never recorded it. Check that Messages on the "
-                           "Mac is signed in and, for SMS, that Text Message Forwarding to this Mac is on."), 0
+        _await_verdict = _verdict   # (kept under its old name for the callers below)
 
         async def _confirm_send(ws, client_id: str, chat_id: str, chat_style: int, text: str,
                                 before: int, timeout: float = 60.0, check_id: str | None = None,
-                                moved_to: dict | None = None):
+                                moved_to: dict | None = None, attachment: bool = False,
+                                uncertain: bool = False):
             # check_id: the chat the message actually went to, if not chat_id.
-            ok, error, rowid = await _await_verdict(check_id or chat_id, before, timeout)
+            # uncertain: Messages never answered the send; only chat.db can say
+            # whether it went.
+            started = time.time()
+            ok, error, rowid = await _await_verdict(check_id or chat_id, before, timeout, text=text,
+                                                    attachment=attachment, must_match=uncertain)
             if ok is None:
                 return
+            if ok and uncertain:
+                print(f"[IMSG-SEND] Messages didn't answer, but message {rowid} to {chat_id!r} went out "
+                      f"({time.time() - started:.0f}s later)", flush=True)
             await _send_result(ws, client_id, chat_id, ok, error, rowid=rowid, moved_to=moved_to if ok else None)
             if ok:
                 await _echo_sent(ws, check_id or chat_id, chat_style, text, rowid)
@@ -2131,13 +2242,30 @@ def create_app(core: AppCore) -> FastAPI:
                             # A new group appearing isn't proof the message
                             # went out: check its row like any other send.
                             new_id = moved["chat_identifier"]
-                            v_ok, v_err, rowid = await _await_verdict(new_id, before)
+                            v_ok, v_err, rowid = await _await_verdict(new_id, before, text=text)
                             if v_ok is not False:
                                 await _send_result(ws, client_id, chat_id, True, rowid=rowid, moved_to=moved)
                                 continue
                             moved = f"the new group {new_id} appeared but {v_err[0].lower()}{v_err[1:]}"
                         err = f"{err}; starting a new group with the same people also failed: {moved}"
-                    if not (f_ok and ok):
+                    # Messages not answering in time isn't a "no": the request
+                    # may still go through. Don't call it failed (that invites a
+                    # resend and a double message); watch chat.db for it instead.
+                    text_unsure = bool(text) and not ok and _timed_out(err) and f_ok
+                    file_unsure = bool(file_path) and not f_ok and _timed_out(f_err) and not text
+                    if text_unsure or file_unsure:
+                        print(f"[IMSG-SEND] Messages didn't answer the send to {chat_id!r}; "
+                              f"watching chat.db for it", flush=True)
+                        try:
+                            await ws.send_text(json.dumps({"type": "send_progress", "client_id": client_id,
+                                                           "note": "Messages on the Mac is slow to answer. Checking whether this went…",
+                                                           "extend_ms": 90000}))
+                        except Exception:
+                            pass
+                        _asyncio.create_task(_confirm_send(ws, client_id, chat_id, chat_style, text, before,
+                                                           timeout=app.state.unanswered_send_wait,
+                                                           attachment=file_unsure, uncertain=True))
+                    elif not (f_ok and ok):
                         await _send_result(ws, client_id, chat_id, False, "; ".join(e for e in (f_err, err) if e))
                     elif text or file_path:
                         # Messages accepting the AppleScript isn't proof it sent:
@@ -2151,9 +2279,11 @@ def create_app(core: AppCore) -> FastAPI:
                                                             moved_id, contact_store.contacts)
                             _asyncio.create_task(_confirm_send(
                                 ws, client_id, chat_id, chat_style, text, before, check_id=moved_id,
+                                attachment=bool(file_path),
                                 moved_to={"chat_identifier": moved_id, "chat_style": 43, "display_name": name}))
                         else:
-                            _asyncio.create_task(_confirm_send(ws, client_id, chat_id, chat_style, text, before))
+                            _asyncio.create_task(_confirm_send(ws, client_id, chat_id, chat_style, text, before,
+                                                               attachment=bool(file_path)))
         except WebSocketDisconnect:
             pass
         except Exception as e:

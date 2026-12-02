@@ -11,6 +11,12 @@ from imessage_sender import IMessageSender
 from models import ChatMessage
 
 
+def _norm_text(text: str) -> str:
+    """Text as compared between what was sent and what chat.db recorded."""
+    import unicodedata
+    return unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\ufffc", "").strip()
+
+
 class MessageHandler(Protocol):
     async def forward_to_output(self, msg: ChatMessage) -> None: ...
 
@@ -23,6 +29,10 @@ class AppCore:
         self.sender = IMessageSender()
         self._handlers: list[MessageHandler] = []
         self._recently_sent: dict[str, float] = {}
+        # For the health check: when chat.db was last read successfully, and
+        # what went wrong if the latest read failed.
+        self.last_poll_ok = time.time()
+        self.last_poll_error = ""
 
     def add_handler(self, handler: MessageHandler):
         self._handlers.append(handler)
@@ -33,6 +43,7 @@ class AppCore:
                 # In a worker thread: a slow or locked chat.db must not stall
                 # the server (every page's connection shares this event loop).
                 messages = await asyncio.to_thread(self.reader.poll)
+                self.last_poll_ok, self.last_poll_error = time.time(), ""
                 for msg in messages:
                     if self._should_skip(msg):
                         continue
@@ -42,6 +53,7 @@ class AppCore:
                         except Exception as e:
                             print(f"Handler error ({handler.__class__.__name__}): {e}")
             except Exception as e:
+                self.last_poll_error = str(e)
                 print(f"Poll error: {e}")
             await asyncio.sleep(self.config.imessage.poll_interval_seconds)
 
@@ -145,32 +157,61 @@ class AppCore:
             print(f"latest_message_rowid failed: {e}", flush=True)
             return 0
 
-    def find_sent_row(self, chat_identifier: str, after_rowid: int) -> tuple[int, int, bool] | None:
+    def find_sent_row(self, chat_identifier: str, after_rowid: int, text: str | None = None,
+                      attachment: bool = False, claimed=(), strict: bool = False,
+                      rowid: int | None = None) -> tuple[int, int, bool] | None:
         """Our outgoing message in this chat newer than `after_rowid`, as
         (rowid, error, settled). None until Messages has written it to chat.db.
         A non-zero `error` is Messages' own "Not Delivered". Messages writes the
         row before it transmits (error=0, is_sent=0) and only sets the error
         once the send fails, which for SMS can be ~20s later; `settled` is True
         once the row is sent or delivered, so a pending row isn't taken as a
-        success."""
+        success.
+
+        Which row is ours: with `text` (or `attachment`), the oldest row not in
+        `claimed` whose text is exactly that (or that carries an attachment),
+        so a message typed on the phone at the same moment, or a second send
+        from the page, is never mistaken for this one. If none matches and
+        `strict` is False, the oldest unclaimed row. With neither, the newest
+        row (the old rule). With `rowid`, that row and no other."""
         import sqlite3
         conn = sqlite3.connect(f"file:{self.config.imessage.db_path}?mode=ro", uri=True)
         try:
-            row = conn.execute(
+            rows = conn.execute(
                 """SELECT m.ROWID, COALESCE(m.error, 0),
                           COALESCE(m.is_sent, 0) OR COALESCE(m.is_delivered, 0)
-                          OR COALESCE(m.date_delivered, 0) != 0
+                          OR COALESCE(m.date_delivered, 0) != 0,
+                          m.text, m.attributedBody, m.cache_has_attachments
                    FROM message m
                    JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
                    JOIN chat c ON cmj.chat_id = c.ROWID
                    WHERE c.chat_identifier = ? AND m.is_from_me = 1 AND m.ROWID > ?
                      AND m.item_type = 0 AND m.associated_message_type = 0
-                   ORDER BY m.ROWID DESC LIMIT 1""",
-                (chat_identifier, after_rowid),
-            ).fetchone()
-            return (row[0], row[1], bool(row[2])) if row else None
+                     AND (? IS NULL OR m.ROWID = ?)
+                   ORDER BY m.ROWID ASC LIMIT 50""",
+                (chat_identifier, after_rowid, rowid, rowid),
+            ).fetchall()
         finally:
             conn.close()
+        if not rows:
+            return None
+        result = lambda r: (r[0], r[1], bool(r[2]))
+        if rowid is not None or (text is None and not attachment):
+            return result(rows[-1])
+        free = [r for r in rows if r[0] not in claimed]
+        want = _norm_text(text) if text is not None else None
+        for r in free:
+            if want is not None:
+                body = r[3]
+                if body is None and r[4]:
+                    body = self.reader._extract_attributed_text(r[4])
+                if body is not None and _norm_text(body) == want:
+                    return result(r)
+            elif r[5]:
+                return result(r)
+        if strict or not free:
+            return None
+        return result(free[0])
 
     def _should_skip(self, msg: ChatMessage) -> bool:
         if msg.is_from_me and self._was_recently_sent(msg):

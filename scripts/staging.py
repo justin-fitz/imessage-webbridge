@@ -158,6 +158,7 @@ class FakeSender:
       [slow]  the AppleScript times out, but the message goes out 3s later
       [lost]  the AppleScript times out and nothing is ever written
       [error] the row is written, then Messages marks it Not Delivered
+      [rival] another message of mine reaches the chat first; this one 2.5s later
     """
 
     def __init__(self, db: DemoDb | None):
@@ -179,6 +180,11 @@ class FakeSender:
             self.last_error = "Messages got an error: demo refusal (-1708)"
             return False
         write = lambda: self.db.add_message(chat_identifier, text, from_me=True)
+        if "[rival]" in text:
+            # Something else of mine lands in the chat first (typed on the phone).
+            self.db.add_message(chat_identifier, "typed on my phone just then", from_me=True)
+            self._later(2.5, write)
+            return True
         if "[slow]" in text:
             self._later(3.0, write)
             self.last_error = "Messages did not respond within 10s"
@@ -200,6 +206,11 @@ class FakeSender:
 
     def find_loaded_groups(self, members):
         return []
+
+    messages_down = ""       # set to a reason to make Messages look unresponsive
+
+    def check_messages(self):
+        return (not self.messages_down), self.messages_down
 
 
 def build_app(port: int = 8099, real_db: bool = False, fresh: bool = True):
@@ -244,7 +255,10 @@ web:
     from web_server import create_app
     core = AppCore(load_config(cfg_path))
     core.sender = FakeSender(demo)
-    return create_app(core), core, demo, password
+    app = create_app(core)
+    app.state.health.interval = 1.0          # tests shouldn't wait a minute for a banner
+    app.state.unanswered_send_wait = 10.0
+    return app, core, demo, password
 
 
 def main():
