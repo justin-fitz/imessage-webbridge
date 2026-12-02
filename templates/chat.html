@@ -1533,18 +1533,8 @@ async function syncOpenChat() {
   if (!messages || state.chatId !== chatId) return;
   const onScreen = new Map();
   el.querySelectorAll('.msg[data-rowid]').forEach(b => onScreen.set(b.dataset.rowid, b));
-  let maxRowid = 0, minRowid = Infinity;
-  onScreen.forEach((_, k) => { maxRowid = Math.max(maxRowid, Number(k)); minRowid = Math.min(minRowid, Number(k)); });
-  // A message missing from the middle of what's on screen (the live feed
-  // never delivered it) can't be appended in place: redraw the conversation.
-  const holes = messages.filter(m => m.rowid > minRowid && m.rowid < maxRowid && !onScreen.has(String(m.rowid))
-                                     && !(m.is_from_me && document.querySelector('#messages .msg.from-me:not([data-rowid])')))
-                        .map(m => m.rowid).join(',');
-  // (Once per set of holes: a row the page never draws must not cause a redraw on every sync.)
-  if (holes && syncOpenChat.redrawn !== chatId + ':' + holes) {
-    syncOpenChat.redrawn = chatId + ':' + holes;
-    el.innerHTML = ''; chatViews.delete(chatId); await loadOpenChat(); return;
-  }
+  let maxRowid = 0;
+  onScreen.forEach((_, k) => { maxRowid = Math.max(maxRowid, Number(k)); });
   let newestIncoming = 0;
   for (const msg of messages) {
     const have = onScreen.get(String(msg.rowid));
