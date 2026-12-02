@@ -451,14 +451,27 @@ class ConnectionManager:
         if ws in self.active:
             self.active.remove(ws)
 
+    SEND_TIMEOUT = 5.0     # seconds a client gets to take one event
+
     async def broadcast(self, data: dict):
+        """Send to every page at once. A connection that can't take the event
+        in time (a phone that went to sleep mid-stream) is dropped, and never
+        holds up the others or the poller that is waiting on this."""
         message = json.dumps(data)
-        for ws in list(self.active):
+
+        async def send(ws: WebSocket):
             try:
-                await ws.send_text(message)
+                await asyncio.wait_for(ws.send_text(message), timeout=self.SEND_TIMEOUT)
             except Exception:
-                if ws in self.active:
-                    self.active.remove(ws)
+                self.disconnect(ws)
+                try:
+                    await asyncio.wait_for(ws.close(), timeout=1.0)
+                except Exception:
+                    pass
+
+        clients = list(self.active)
+        if clients:
+            await asyncio.gather(*(send(ws) for ws in clients))
 
 
 class ChangeWatcher:
@@ -592,11 +605,17 @@ class StatusPoller:
                 print(f"Status poll error: {e}")
             await asyncio.sleep(self.interval)
 
+    def _query(self, sql: str) -> list:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.row_factory = sqlite3.Row
+            return conn.execute(sql).fetchall()
+        finally:
+            conn.close()
+
     async def _check_status_changes(self):
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA query_only = ON")
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("""
+        rows = await asyncio.to_thread(self._query, """
             SELECT m.ROWID, m.date_delivered, m.date_read, m.was_delivered_quietly,
                    COALESCE(m.error, 0) AS error, c.chat_identifier
             FROM message m
@@ -607,8 +626,7 @@ class StatusPoller:
               AND m.associated_message_type = 0
             ORDER BY m.ROWID DESC
             LIMIT 20
-        """).fetchall()
-        conn.close()
+        """)
 
         for row in rows:
             rid = row["ROWID"]
@@ -655,10 +673,7 @@ class StatusPoller:
         await self._check_read_sync(conn_path=self.db_path)
 
     async def _check_read_sync(self, conn_path: str):
-        conn = sqlite3.connect(conn_path)
-        conn.execute("PRAGMA query_only = ON")
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("""
+        rows = await asyncio.to_thread(self._query, """
             SELECT m.ROWID, m.is_read, c.chat_identifier
             FROM message m
             JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
@@ -668,8 +683,7 @@ class StatusPoller:
               AND m.associated_message_type = 0
             ORDER BY m.ROWID DESC
             LIMIT 50
-        """).fetchall()
-        conn.close()
+        """)
 
         chats_now_read = set()
         for row in rows:
@@ -926,13 +940,73 @@ _ATTACHMENT_TTL = 3600
 _TEMP_MAX_AGE = 3 * 86400     # uploads and converted photos in temp_dir
 
 
+# Attachment links. A file's link is derived from its path with a secret kept
+# in the state DB, so it is the same every time the file is listed (one entry
+# per file however often a conversation is re-fetched) and still works after
+# the bridge restarts, as long as it was listed within the last hour.
+_attachment_secret: bytes = secrets.token_bytes(32)      # replaced by the stored one at startup
+_attachment_store: sqlite3.Connection | None = None
+_attachment_store_lock = threading.Lock()
+_ATTACHMENT_PERSIST_EVERY = 600.0     # re-record a link in the state DB at most this often
+
+
+def _init_attachment_store(db_path: str) -> None:
+    global _attachment_secret, _attachment_store
+    with _attachment_store_lock:
+        conn = sqlite3.connect(db_path, check_same_thread=False, timeout=5)
+        conn.execute("CREATE TABLE IF NOT EXISTS attachment_links (token TEXT PRIMARY KEY, path TEXT NOT NULL, listed REAL NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS attachment_secret (id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL)")
+        conn.execute("DELETE FROM attachment_links WHERE listed < ?", (time.time() - _ATTACHMENT_TTL,))
+        row = conn.execute("SELECT secret FROM attachment_secret WHERE id = 1").fetchone()
+        if row:
+            _attachment_secret = bytes(row[0])
+        else:
+            conn.execute("INSERT INTO attachment_secret (id, secret) VALUES (1, ?)", (_attachment_secret,))
+        conn.commit()
+        _attachment_store = conn
+
+
+def _attachment_token(filepath: str) -> str:
+    import base64
+    import hmac
+    digest = hmac.new(_attachment_secret, filepath.encode("utf-8", "surrogateescape"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest[:24]).decode()
+
+
 def _register_attachment(filepath: str) -> str | None:
     if not filepath or not os.path.exists(filepath):
         return None
-    token = secrets.token_urlsafe(24)
-    _attachment_registry[token] = (filepath, time.time())
+    token = _attachment_token(filepath)
+    now = time.time()
+    known = _attachment_registry.get(token)
+    _attachment_registry[token] = (filepath, now)
+    if _attachment_store is not None and (known is None or now - known[1] > _ATTACHMENT_PERSIST_EVERY):
+        try:
+            with _attachment_store_lock:
+                _attachment_store.execute("INSERT OR REPLACE INTO attachment_links (token, path, listed) VALUES (?, ?, ?)",
+                                          (token, filepath, now))
+                _attachment_store.commit()
+        except sqlite3.Error as e:
+            print(f"Could not record an attachment link: {e}", flush=True)
     name = os.path.basename(filepath)
     return f"/api/attachments/{token}/{urllib.parse.quote(name)}"
+
+
+def _lookup_attachment(token: str) -> tuple[str, float] | None:
+    """(path, when last listed) for a link, from memory or, after a restart,
+    from the state DB."""
+    entry = _attachment_registry.get(token)
+    if entry or _attachment_store is None:
+        return entry
+    try:
+        with _attachment_store_lock:
+            row = _attachment_store.execute("SELECT path, listed FROM attachment_links WHERE token = ?", (token,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    _attachment_registry[token] = (row[0], row[1])
+    return row[0], row[1]
 
 
 def _prune_attachments():
@@ -940,6 +1014,13 @@ def _prune_attachments():
     expired = [k for k, (_, ts) in _attachment_registry.items() if now - ts > _ATTACHMENT_TTL]
     for k in expired:
         del _attachment_registry[k]
+    if _attachment_store is not None:
+        try:
+            with _attachment_store_lock:
+                _attachment_store.execute("DELETE FROM attachment_links WHERE listed < ?", (now - _ATTACHMENT_TTL,))
+                _attachment_store.commit()
+        except sqlite3.Error:
+            pass
 
 
 _TAPBACK_MAP = {
@@ -1374,6 +1455,7 @@ def create_app(core: AppCore) -> FastAPI:
                         headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
 
     _init_session_db(core.config.app.state_db)
+    _init_attachment_store(core.config.app.state_db)
     # Temp dir can contain decrypted message attachments (HEIC→JPEG conversions).
     # Restrict to owner-only so other local users can't read them.
     _temp_dir = core.config.app.temp_dir
@@ -1730,7 +1812,7 @@ def create_app(core: AppCore) -> FastAPI:
     async def sync_contacts(session: str | None = Cookie(default=None, alias="session")):
         if password and not _valid_session(session):
             raise HTTPException(status_code=401)
-        contact_store.sync()
+        await asyncio.to_thread(contact_store.sync)
         web_handler.contacts = contact_store.contacts
         return {"count": contact_store.count, "last_sync": contact_store.last_sync}
 
@@ -1861,7 +1943,7 @@ def create_app(core: AppCore) -> FastAPI:
         created = False
         stale_group = None
         if len(recipients) > 1:
-            group = find_group_chat(core.config.imessage.db_path, recipients)
+            group = await asyncio.to_thread(find_group_chat, core.config.imessage.db_path, recipients)
             if group:
                 chat_id, style = group
                 ok, err, moved = await asyncio.to_thread(core.send_to_imessage_ex, chat_id, style, text=text)
@@ -1894,10 +1976,11 @@ def create_app(core: AppCore) -> FastAPI:
                 raise HTTPException(status_code=502, detail=f"Messages could not send: {err}")
         # Refresh known chats so WebSocket sending works for this chat going forward
         nonlocal known_chats
-        known_chats = _get_known_chat_identifiers(core.config.imessage.db_path)
+        known_chats = await asyncio.to_thread(_get_known_chat_identifiers, core.config.imessage.db_path)
         if created:
             web_handler._group_names.pop(chat_id, None)
-        name = group_display_name(core.config.imessage.db_path, chat_id, contact_store.contacts) if style == 43 else (resolve_identifier(chat_id, contact_store.contacts) or chat_id)
+        name = (await asyncio.to_thread(group_display_name, core.config.imessage.db_path, chat_id, contact_store.contacts)
+                if style == 43 else (resolve_identifier(chat_id, contact_store.contacts) or chat_id))
         return {"ok": True, "chat_identifier": chat_id, "chat_style": style, "display_name": name, "created": created}
 
     @app.get("/api/chats/{chat_identifier:path}/messages")
@@ -1966,12 +2049,12 @@ def create_app(core: AppCore) -> FastAPI:
     async def serve_attachment(token: str, filename: str, session: str | None = Cookie(default=None, alias="session")):
         if password and not _valid_session(session):
             raise HTTPException(status_code=401)
-        entry = _attachment_registry.get(token)
+        entry = _lookup_attachment(token)
         if not entry:
             raise HTTPException(status_code=404)
         filepath, created_at = entry
         if time.time() - created_at > _ATTACHMENT_TTL:
-            del _attachment_registry[token]
+            _attachment_registry.pop(token, None)
             raise HTTPException(status_code=404)
         if not os.path.exists(filepath):
             raise HTTPException(status_code=404)

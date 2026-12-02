@@ -353,6 +353,72 @@ class TestStatusPoller:
 
 # --- Connection limit tests ---
 
+class TestBroadcastIsolation:
+    def test_a_stuck_client_does_not_hold_up_the_others(self):
+        import asyncio
+        from web_server import ConnectionManager
+
+        class Client:
+            def __init__(self, hang=False):
+                self.hang, self.got, self.closed = hang, [], False
+
+            async def send_text(self, m):
+                if self.hang:
+                    await asyncio.sleep(3600)
+                self.got.append(m)
+
+            async def close(self):
+                self.closed = True
+
+        async def run():
+            m = ConnectionManager()
+            m.SEND_TIMEOUT = 0.05
+            good1, stuck, good2 = Client(), Client(hang=True), Client()
+            m.active = [good1, stuck, good2]
+            started = time.time()
+            await m.broadcast({"type": "x"})
+            return m, good1, stuck, good2, time.time() - started
+
+        m, good1, stuck, good2, took = asyncio.run(run())
+        assert good1.got and good2.got and not stuck.got
+        assert stuck not in m.active and stuck.closed and good1 in m.active
+        assert took < 1.0
+
+
+class TestAttachmentLinks:
+    def test_link_is_stable_and_survives_a_restart(self, tmp_path):
+        import web_server as w
+        f = tmp_path / "photo.jpg"
+        f.write_bytes(b"x")
+        state = str(tmp_path / "state.db")
+        old_store, old_secret = w._attachment_store, w._attachment_secret
+        try:
+            w._init_attachment_store(state)
+            url = w._register_attachment(str(f))
+            assert w._register_attachment(str(f)) == url            # same file, same link
+            token = url.split("/")[3]
+            # "Restart": memory is gone, the state DB is reopened.
+            w._attachment_registry.pop(token)
+            w._attachment_secret = b"\0" * 32
+            w._init_attachment_store(state)
+            assert w._lookup_attachment(token)[0] == str(f)
+            assert w._register_attachment(str(f)) == url            # the secret came back too
+            assert w._lookup_attachment("no-such-token") is None
+        finally:
+            w._attachment_store, w._attachment_secret = old_store, old_secret
+
+    def test_links_differ_per_file_and_expire(self, tmp_path):
+        import web_server as w
+        a, b = tmp_path / "a.jpg", tmp_path / "b.jpg"
+        a.write_bytes(b"x"); b.write_bytes(b"y")
+        ua, ub = w._register_attachment(str(a)), w._register_attachment(str(b))
+        assert ua.split("/")[3] != ub.split("/")[3]
+        token = ua.split("/")[3]
+        w._attachment_registry[token] = (str(a), time.time() - 2 * w._ATTACHMENT_TTL)
+        w._prune_attachments()
+        assert token not in w._attachment_registry
+
+
 class TestFindSentRow:
     """Which chat.db row a send from the page became."""
 

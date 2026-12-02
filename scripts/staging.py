@@ -126,6 +126,19 @@ class DemoDb:
         finally:
             c.close()
 
+    def add_attachment(self, message_rowid: int, path: str, mime: str = "image/png") -> None:
+        c = self._conn()
+        try:
+            guid = f"ATT-{secrets.token_hex(6)}"
+            aid = c.execute("INSERT INTO attachment (guid, original_guid, filename, mime_type, transfer_name, total_bytes, "
+                            "transfer_state) VALUES (?, ?, ?, ?, ?, ?, 5)",
+                            (guid, guid, path, mime, os.path.basename(path), os.path.getsize(path))).lastrowid
+            c.execute("INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (?, ?)", (message_rowid, aid))
+            c.execute("UPDATE message SET cache_has_attachments = 1 WHERE ROWID = ?", (message_rowid,))
+            c.commit()
+        finally:
+            c.close()
+
     def link(self, rowid: int, chat_identifier: str) -> None:
         self.run("INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (?, ?, 0)",
                  (self.chat_rowid(chat_identifier), rowid))

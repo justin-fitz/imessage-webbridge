@@ -305,6 +305,34 @@ def banner_when_messages_stops_answering(t: Ctx):
     t.page.wait_for_selector("#health-banner.show", state="detached", timeout=15000)
 
 
+_PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+                     "0000000d49444154789c6360f8cfc0f01f0005000201a5a2b1d10000000049454e44ae426082")
+
+
+@check
+def picture_shows_and_its_link_survives_a_restart(t: Ctx):
+    import web_server
+    os.makedirs(os.path.join(staging.STAGING, "attachments"), exist_ok=True)
+    path = os.path.join(staging.STAGING, "attachments", "pixel.png")
+    with open(path, "wb") as f:
+        f.write(_PNG)
+    t.open(A)
+    rid = t.demo.add_message(A, None, link=False)
+    t.demo.add_attachment(rid, path)
+    t.demo.link(rid, A)
+    t.wait_row(rid)
+    img = f'#messages .msg[data-rowid="{rid}"] img.msg-img'
+    t.page.wait_for_function("sel => { const i = document.querySelector(sel); return i && i.complete && i.naturalWidth > 0; }",
+                             arg=img, timeout=8000)
+    src = t.page.get_attribute(img, "src")
+    web_server._attachment_registry.clear()            # what a restart does to the bridge's memory
+    status = t.page.evaluate("async u => (await fetch(u)).status", src)
+    assert status == 200, f"the picture's link stopped working after a restart ({status})"
+    t.open(B)
+    t.open(A)
+    assert t.page.get_attribute(img, "src") == src, "same picture, same link"
+
+
 def _free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
